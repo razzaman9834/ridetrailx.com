@@ -1,0 +1,16 @@
+{
+  "name": "RideTrailX",
+  "short_name": "RideTrailX",
+  "description": "A relaxing open-world endless 3D motorcycle riding game with procedural terrain.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#121212",
+  "theme_color": "#f97316",
+  "icons": [
+    {
+      "src": "/favicon.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
