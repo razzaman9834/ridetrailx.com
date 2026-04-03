@@ -1,0 +1,1099 @@
+import * as THREE from 'three';
+import { NoiseGenerator } from './noise.js';
+
+const BIOME_NAMES = ['grasslands', 'desert', 'snow', 'mountains', 'highway'];
+const ROUTE_PROFILES = ['random', 'hill-road', 'river-run', 'town-run', 'open-highway'];
+const BIOME_COLORS = {
+  grasslands: new THREE.Color(0x73b561),
+  desert: new THREE.Color(0xd8bf74),
+  snow: new THREE.Color(0xe4eff8),
+  mountains: new THREE.Color(0x72706a),
+  highway: new THREE.Color(0x556067)
+};
+const BIOME_COLOR_LIST = BIOME_NAMES.map((name) => BIOME_COLORS[name]);
+const ROAD_TINT = new THREE.Color(0x383a40);
+const RIVER_TINT = new THREE.Color(0x4b7ca5);
+const TOWN_TINT = new THREE.Color(0x8c8d8b);
+const SNOW_TINT = new THREE.Color(0xf4f7fb);
+
+function smoothstep(edge0, edge1, x) {
+  const t = THREE.MathUtils.clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function normalizeWeights(weights) {
+  const total = weights.reduce((sum, value) => sum + value, 0);
+  return weights.map((value) => value / total);
+}
+
+function seededRandom(seed) {
+  const value = Math.sin(seed * 127.1) * 43758.5453123;
+  return value - Math.floor(value);
+}
+
+function createRoadQuaternion(tangent, normal) {
+  const up = normal.clone().normalize();
+  const forward = tangent.clone().projectOnPlane(up).normalize();
+  const side = new THREE.Vector3().crossVectors(up, forward).normalize();
+  const correctedForward = new THREE.Vector3().crossVectors(side, up).normalize();
+  const matrix = new THREE.Matrix4().makeBasis(side, up, correctedForward);
+  return new THREE.Quaternion().setFromRotationMatrix(matrix);
+}
+
+function orientAlongNormal(object, normal) {
+  object.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal.clone().normalize());
+}
+
+function setUprightOrientation(object, yaw = 0) {
+  object.rotation.set(0, yaw, 0);
+}
+
+export class TerrainManager {
+  constructor(sceneManager, quality = 'high', routeProfile = 'random') {
+    this.sceneManager = sceneManager;
+    this.group = new THREE.Group();
+    this.group.name = 'terrainWorld';
+    this.sceneManager.add(this.group);
+
+    this.noise = new NoiseGenerator(17);
+    this.chunkSize = 120;
+    this.routeProfile = routeProfile;
+    this.activeChunks = new Map();
+    this.chunkPool = [];
+    this.chunkQueue = [];
+    this.pendingChunkKeys = new Set();
+    this.currentChunkBuild = null;
+    this.currentNeededKeys = new Set();
+    this.surfaceState = { wetness: 0, snow: 0 };
+    this.propGeo = this.createPropGeometryCache();
+    this.propMaterials = new Map();
+    this.waterMaterial = new THREE.MeshPhysicalMaterial({
+      color: 0x3d79a3,
+      emissive: 0x153447,
+      emissiveIntensity: 0.18,
+      transparent: true,
+      opacity: 0.84,
+      roughness: 0.1,
+      metalness: 0.08,
+      clearcoat: 0.72,
+      clearcoatRoughness: 0.18,
+      transmission: 0.08
+    });
+    this.waterLineMaterial = new THREE.MeshStandardMaterial({
+      color: 0x7bc2ef,
+      emissive: 0x204865,
+      roughness: 0.4,
+      metalness: 0.1
+    });
+    this.setQuality(quality);
+  }
+
+  getAvailableRouteProfiles() {
+    return [...ROUTE_PROFILES];
+  }
+
+  setRouteProfile(routeProfile) {
+    this.routeProfile = ROUTE_PROFILES.includes(routeProfile) ? routeProfile : 'random';
+    this.clearChunks();
+  }
+
+  setQuality(quality) {
+    this.quality = quality;
+    this.enablePropShadows = quality === 'high';
+    this.config = quality === 'high'
+      ? { resolution: 34, radius: 3, propDensity: 0.92 }
+      : { resolution: 18, radius: 2, propDensity: 0.42 };
+    this.chunkBuildVertexBudget = quality === 'high' ? 140 : 220;
+    this.chunkBuildFrameBudgetMs = quality === 'high' ? 3.5 : 5;
+    this.clearChunks();
+  }
+
+  clearChunks() {
+    for (const [, chunk] of this.activeChunks) {
+      this.recycleChunk(chunk);
+    }
+    this.activeChunks.clear();
+    this.chunkQueue = [];
+    this.pendingChunkKeys.clear();
+    this.currentChunkBuild = null;
+  }
+
+  getRoutePreset(z) {
+    if (this.routeProfile !== 'random') {
+      return this.routeProfile;
+    }
+
+    const macro = this.noise.fractal1D(z * 0.00021 + 51.7, 4, 0.57, 2.05);
+    if (macro < -0.32) return 'hill-road';
+    if (macro < 0.02) return 'river-run';
+    if (macro < 0.34) return 'town-run';
+    return 'open-highway';
+  }
+
+  getRoadInfo(z) {
+    const preset = this.getRoutePreset(z);
+    const baseCenter = this.noise.ribbon(z, 0.0042, 0.0013, 42);
+    const routeWave = this.noise.ribbon(z + 120, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14);
+    const center = baseCenter + routeWave * (preset === 'town-run' ? 0.45 : 0.25);
+    const derivative = (
+      this.noise.ribbon(z + 2, 0.0042, 0.0013, 42) -
+      this.noise.ribbon(z - 2, 0.0042, 0.0013, 42)
+    ) / 4;
+    const curveDerivative = (
+      this.noise.ribbon(z + 122, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14) -
+      this.noise.ribbon(z + 118, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14)
+    ) / 4;
+    const tangent = new THREE.Vector3(derivative + curveDerivative * 0.35, 0, 1).normalize();
+    const townFactor = this.getTownFactor(z);
+    const widthMap = {
+      'hill-road': 7.8,
+      'river-run': 9.2,
+      'town-run': 10.6 + townFactor * 2.4,
+      'open-highway': 12.6
+    };
+    const width = widthMap[preset] || 9.5;
+    return {
+      center,
+      tangent,
+      width,
+      preset,
+      townFactor
+    };
+  }
+
+  getRiverInfo(z) {
+    const preset = this.getRoutePreset(z);
+    const road = this.getRoadInfo(z);
+    const riverActivity =
+      preset === 'river-run' ? 1 :
+      preset === 'hill-road' ? 0.58 :
+      preset === 'town-run' ? 0.4 :
+      preset === 'open-highway' ? 0.22 :
+      0.45;
+    const local = THREE.MathUtils.clamp(this.noise.fractal1D(z * 0.00055 - 8.7, 4, 0.58, 2.1) * 0.7 + 0.6, 0, 1);
+    const active = riverActivity * local > 0.28;
+    const side = this.noise.fractal1D(z * 0.00037 + 22.4, 3, 0.6, 2.2) > 0 ? 1 : -1;
+    const offset = road.width + 12 + riverActivity * 10 + Math.abs(this.noise.ribbon(z - 90, 0.0021, 0.0009, 9));
+    const center = road.center + side * offset;
+    const width = 8 + riverActivity * 6 + Math.abs(this.noise.fractal1D(z * 0.0018 + 73, 3, 0.5, 2.1)) * 3;
+    const waterLevel = this.noise.fractal1D(z * 0.0014 + 9.1, 4, 0.55, 2.15) * 2.8 - 2.4;
+    return { active, center, width, waterLevel, side };
+  }
+
+  getTownFactor(z) {
+    const preset = this.getRoutePreset(z);
+    const districtWave = this.noise.fractal1D(z * 0.00065 + 200, 4, 0.58, 2.05) * 0.5 + 0.5;
+    if (preset === 'town-run') {
+      return smoothstep(0.22, 0.72, districtWave);
+    }
+    if (preset === 'open-highway') {
+      return smoothstep(0.7, 0.94, districtWave) * 0.72;
+    }
+    return smoothstep(0.82, 0.98, districtWave) * 0.5;
+  }
+
+  getBiomeWeights(x, z) {
+    const preset = this.getRoutePreset(z);
+    const climate = this.noise.fractal2D(x * 0.0007, z * 0.0007, 5, 0.54, 2.1);
+    const moisture = this.noise.fractal2D(x * 0.00085 + 24, z * 0.00085 - 11, 4, 0.56, 2.2);
+    const rugged = Math.abs(this.noise.fractal2D(x * 0.0015 - 37, z * 0.0015 + 79, 4, 0.48, 2.3));
+
+    const grass = Math.max(0.12, 1.1 - Math.abs(climate) - Math.max(0, -moisture * 0.4));
+    const desert = Math.max(0.08, climate * 0.9 - moisture * 0.6 + 0.45);
+    const snow = Math.max(0.05, -climate * 0.85 + moisture * 0.25 + 0.4);
+    const mountains = Math.max(0.1, rugged * 1.4 + Math.max(0, -climate) * 0.18);
+    const highway = Math.max(0.05, this.noise.fractal1D(z * 0.00042 - 12, 4, 0.58, 2.1) * 0.75 + 0.45);
+
+    const biases = {
+      'hill-road': [0.8, 0.2, 0.18, 1.95, 0.35],
+      'river-run': [1.25, 0.3, 0.1, 0.95, 0.42],
+      'town-run': [0.85, 0.14, 0.08, 0.45, 1.5],
+      'open-highway': [0.75, 0.18, 0.06, 0.32, 1.8]
+    };
+    const bias = biases[preset] || [1, 1, 1, 1, 1];
+
+    return normalizeWeights([
+      grass * bias[0],
+      desert * bias[1],
+      snow * bias[2],
+      mountains * bias[3],
+      highway * bias[4]
+    ]);
+  }
+
+  getDominantBiome(x, z) {
+    const weights = this.getBiomeWeights(x, z);
+    let best = 0;
+    for (let i = 1; i < weights.length; i += 1) {
+      if (weights[i] > weights[best]) {
+        best = i;
+      }
+    }
+    return BIOME_NAMES[best];
+  }
+
+  getHeight(x, z) {
+    const preset = this.getRoutePreset(z);
+    const weights = this.getBiomeWeights(x, z);
+    const road = this.getRoadInfo(z);
+    const river = this.getRiverInfo(z);
+    const townFactor = this.getTownFactor(z);
+    const roadDistance = Math.abs(x - road.center);
+    const detail = this.noise.fractal2D(x * 0.012, z * 0.012, 3, 0.5, 2.1);
+    const gentle = this.noise.fractal2D(x * 0.0032, z * 0.0032, 4, 0.56, 2.1);
+    const desertDunes = Math.abs(this.noise.fractal2D(x * 0.0065 + 120, z * 0.0065 - 30, 3, 0.65, 2.15));
+    const snowRoll = this.noise.fractal2D(x * 0.0045 - 10, z * 0.0045 + 70, 4, 0.55, 2.1);
+    const mountainRidge = Math.pow(Math.abs(this.noise.fractal2D(x * 0.008, z * 0.008, 5, 0.5, 2.3)), 1.75);
+    const hillRise = Math.abs(this.noise.fractal1D(z * 0.00125 + 18, 4, 0.57, 2.1)) * (preset === 'hill-road' ? 18 : 7);
+
+    const heights = [
+      gentle * 7 + detail * 2.5,
+      desertDunes * 8 + gentle * 1.8,
+      snowRoll * 6 + gentle * 3 + 2,
+      mountainRidge * 30 + detail * 4 + hillRise,
+      gentle * 2 + detail
+    ];
+
+    let baseHeight = 0;
+    for (let i = 0; i < heights.length; i += 1) {
+      baseHeight += heights[i] * weights[i];
+    }
+
+    if (townFactor > 0.35) {
+      const townDistance = smoothstep(road.width * 1.4, road.width * 5.8, roadDistance);
+      baseHeight = THREE.MathUtils.lerp(baseHeight, gentle * 3 + 1.2, townFactor * 0.36 * townDistance);
+    }
+
+    if (river.active) {
+      const riverDistance = Math.abs(x - river.center);
+      const riverInfluence = 1 - smoothstep(river.width * 0.45, river.width * 1.45, riverDistance);
+      const riverBed = river.waterLevel - 1.4 + detail * 0.35;
+      baseHeight = THREE.MathUtils.lerp(baseHeight, riverBed, riverInfluence);
+    }
+
+    const hillRoadElevation = preset === 'hill-road'
+      ? this.noise.fractal1D(z * 0.0015 + 2.2, 4, 0.58, 2.2) * 10 + 6
+      : this.noise.fractal1D(z * 0.0034 + 2.2, 4, 0.58, 2.2) * 2.2;
+    const roadBase = hillRoadElevation;
+    const roadInfluence = 1 - smoothstep(road.width * 0.8, road.width * 2.9, roadDistance);
+    const roadCrown = THREE.MathUtils.clamp(1 - roadDistance / Math.max(road.width, 1), -1, 1) * 0.22;
+    return THREE.MathUtils.lerp(baseHeight, roadBase + roadCrown, roadInfluence * 0.92);
+  }
+
+  getSurfaceSample(x, z) {
+    const height = this.getHeight(x, z);
+    const dx = this.getHeight(x + 1.2, z) - this.getHeight(x - 1.2, z);
+    const dz = this.getHeight(x, z + 1.2) - this.getHeight(x, z - 1.2);
+    const normal = new THREE.Vector3(-dx, 2.4, -dz).normalize();
+    const road = this.getRoadInfo(z);
+    const river = this.getRiverInfo(z);
+    const biome = this.getDominantBiome(x, z);
+    const routePreset = this.getRoutePreset(z);
+    const townFactor = this.getTownFactor(z);
+    const roadDistance = Math.abs(x - road.center);
+    return {
+      height,
+      normal,
+      biome,
+      road,
+      river,
+      routePreset,
+      townFactor,
+      roadDistance,
+      isOnRoad: roadDistance <= road.width * 1.1
+    };
+  }
+
+  getRoadSnap(z, laneOffset = 0) {
+    const road = this.getRoadInfo(z);
+    const x = road.center + laneOffset;
+    const sample = this.getSurfaceSample(x, z);
+    return {
+      x,
+      z,
+      height: sample.height,
+      normal: sample.normal,
+      tangent: road.tangent,
+      preset: road.preset
+    };
+  }
+
+  update(playerPosition) {
+    const centerChunkX = Math.floor(playerPosition.x / this.chunkSize);
+    const centerChunkZ = Math.floor(playerPosition.z / this.chunkSize);
+    const needed = new Set();
+
+    for (let z = centerChunkZ - this.config.radius; z <= centerChunkZ + this.config.radius; z += 1) {
+      for (let x = centerChunkX - this.config.radius; x <= centerChunkX + this.config.radius; x += 1) {
+        const key = `${x},${z}`;
+        needed.add(key);
+        if (!this.activeChunks.has(key) && !this.pendingChunkKeys.has(key)) {
+          this.pendingChunkKeys.add(key);
+          this.chunkQueue.push({
+            key,
+            x,
+            z,
+            distance: Math.abs(x - centerChunkX) + Math.abs(z - centerChunkZ)
+          });
+        }
+      }
+    }
+
+    this.chunkQueue = this.chunkQueue
+      .filter((entry) => needed.has(entry.key))
+      .sort((a, b) => a.distance - b.distance);
+    this.pendingChunkKeys = new Set(this.chunkQueue.map((entry) => entry.key));
+    this.currentNeededKeys = needed;
+
+    for (const [key, chunk] of this.activeChunks) {
+      if (!needed.has(key)) {
+        this.recycleChunk(chunk);
+        this.activeChunks.delete(key);
+      }
+    }
+
+    const initialBudget = this.activeChunks.size === 0 ? 8 : 0;
+    if (initialBudget > 0) {
+      this.processInitialChunkQueue(initialBudget);
+    } else {
+      this.processChunkQueueIncremental();
+    }
+    this.processSurfaceUpdates(this.quality === 'high' ? 2 : 3);
+  }
+
+  processInitialChunkQueue(limit) {
+    for (let i = 0; i < limit && this.chunkQueue.length > 0; i += 1) {
+      const next = this.chunkQueue.shift();
+      this.pendingChunkKeys.delete(next.key);
+      if (this.activeChunks.has(next.key)) {
+        continue;
+      }
+
+      const chunk = this.obtainChunk();
+      this.populateChunk(chunk, next.x, next.z);
+      this.activeChunks.set(next.key, chunk);
+    }
+  }
+
+  processChunkQueueIncremental() {
+    const startedAt = performance.now();
+
+    while (performance.now() - startedAt < this.chunkBuildFrameBudgetMs) {
+      if (this.currentChunkBuild && !this.currentNeededKeys.has(this.currentChunkBuild.key)) {
+        this.recycleChunk(this.currentChunkBuild.chunk);
+        this.activeChunks.delete(this.currentChunkBuild.key);
+        this.currentChunkBuild = null;
+      }
+
+      if (!this.currentChunkBuild) {
+        const next = this.chunkQueue.shift();
+        if (!next) {
+          break;
+        }
+        this.pendingChunkKeys.delete(next.key);
+        if (this.activeChunks.has(next.key)) {
+          continue;
+        }
+
+        const chunk = this.obtainChunk();
+        chunk.group.visible = false;
+        this.activeChunks.set(next.key, chunk);
+        this.currentChunkBuild = this.createChunkBuildJob(chunk, next.x, next.z, next.key);
+      }
+
+      const finished = this.stepChunkBuild(this.currentChunkBuild);
+      if (!finished) {
+        break;
+      }
+      this.currentChunkBuild = null;
+    }
+  }
+
+  createChunkBuildJob(chunk, chunkX, chunkZ, key) {
+    const resolution = this.config.resolution;
+    const geometry = new THREE.PlaneGeometry(this.chunkSize, this.chunkSize, resolution, resolution);
+    geometry.rotateX(-Math.PI / 2);
+    const position = geometry.attributes.position;
+
+    return {
+      chunk,
+      key,
+      chunkX,
+      chunkZ,
+      keySeed: chunkX * 92821 + chunkZ * 68917,
+      geometry,
+      position,
+      colorArray: new Float32Array(position.count * 3),
+      baseColors: new Float32Array(position.count * 3),
+      color: new THREE.Color(),
+      vertexIndex: 0,
+      phase: 'terrain'
+    };
+  }
+
+  stepChunkBuild(job) {
+    if (job.phase === 'terrain') {
+      const limit = Math.min(job.position.count, job.vertexIndex + this.chunkBuildVertexBudget);
+      for (let i = job.vertexIndex; i < limit; i += 1) {
+        const localX = job.position.getX(i);
+        const localZ = job.position.getZ(i);
+        const worldX = localX + job.chunkX * this.chunkSize;
+        const worldZ = localZ + job.chunkZ * this.chunkSize;
+        const sample = this.getSurfaceSample(worldX, worldZ);
+        job.position.setY(i, sample.height);
+
+        const weights = this.getBiomeWeights(worldX, worldZ);
+        job.color.setRGB(0, 0, 0);
+        for (let index = 0; index < BIOME_COLOR_LIST.length; index += 1) {
+          const biomeColor = BIOME_COLOR_LIST[index];
+          job.color.r += biomeColor.r * weights[index];
+          job.color.g += biomeColor.g * weights[index];
+          job.color.b += biomeColor.b * weights[index];
+        }
+
+        const roadBlend = 1 - smoothstep(sample.road.width * 0.5, sample.road.width * 2.4, sample.roadDistance);
+        if (roadBlend > 0) {
+          job.color.lerp(ROAD_TINT, roadBlend * 0.88);
+        }
+
+        if (sample.river.active) {
+          const riverDistance = Math.abs(worldX - sample.river.center);
+          const riverBlend = 1 - smoothstep(sample.river.width * 0.4, sample.river.width * 1.25, riverDistance);
+          if (riverBlend > 0) {
+            job.color.lerp(RIVER_TINT, riverBlend * 0.72);
+          }
+        }
+
+        if (sample.townFactor > 0.4 && sample.roadDistance > sample.road.width * 1.3) {
+          job.color.lerp(TOWN_TINT, sample.townFactor * 0.12);
+        }
+
+        const vegetation = this.noise.fractal2D(worldX * 0.016, worldZ * 0.016, 2, 0.5, 2);
+        job.color.offsetHSL(0, 0, vegetation * 0.03);
+
+        job.baseColors[i * 3] = job.color.r;
+        job.baseColors[i * 3 + 1] = job.color.g;
+        job.baseColors[i * 3 + 2] = job.color.b;
+      }
+
+      job.vertexIndex = limit;
+      if (job.vertexIndex < job.position.count) {
+        return false;
+      }
+
+      job.geometry.computeVertexNormals();
+      job.geometry.setAttribute('color', new THREE.BufferAttribute(job.colorArray, 3));
+
+      const material = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.96,
+        metalness: 0.03,
+        dithering: true
+      });
+      const mesh = new THREE.Mesh(job.geometry, material);
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = true;
+      mesh.position.set(job.chunkX * this.chunkSize, 0, job.chunkZ * this.chunkSize);
+      mesh.userData.baseColors = job.baseColors;
+      this.applySurfaceToMesh(mesh, this.surfaceState);
+
+      if (job.chunk.mesh) {
+        job.chunk.group.remove(job.chunk.mesh);
+        job.chunk.mesh.geometry.dispose();
+        job.chunk.mesh.material.dispose();
+      }
+      job.chunk.mesh = mesh;
+      job.chunk.group.add(mesh);
+      job.chunk.needsSurfaceUpdate = false;
+      job.phase = 'water';
+      return false;
+    }
+
+    if (job.phase === 'water') {
+      if (job.chunk.water) {
+        job.chunk.group.remove(job.chunk.water);
+        job.chunk.water.geometry.dispose();
+      }
+      job.chunk.water = this.createRiverMesh(job.chunkX, job.chunkZ);
+      if (job.chunk.water) {
+        job.chunk.group.add(job.chunk.water);
+      }
+      job.phase = 'props';
+      return false;
+    }
+
+    for (const prop of job.chunk.props) {
+      job.chunk.group.remove(prop);
+    }
+    job.chunk.props = this.createChunkProps(job.chunkX, job.chunkZ, job.keySeed);
+    job.chunk.props.forEach((prop) => job.chunk.group.add(prop));
+    job.chunk.group.visible = true;
+    return true;
+  }
+
+  processSurfaceUpdates(limit) {
+    if (limit <= 0) {
+      return;
+    }
+
+    let processed = 0;
+    for (const [, chunk] of this.activeChunks) {
+      if (!chunk.needsSurfaceUpdate || !chunk.mesh) {
+        continue;
+      }
+      this.applySurfaceToMesh(chunk.mesh, this.surfaceState);
+      chunk.needsSurfaceUpdate = false;
+      processed += 1;
+      if (processed >= limit) {
+        break;
+      }
+    }
+  }
+
+  obtainChunk() {
+    if (this.chunkPool.length > 0) {
+      const chunk = this.chunkPool.pop();
+      chunk.group.visible = true;
+      return chunk;
+    }
+
+    const group = new THREE.Group();
+    group.frustumCulled = true;
+    this.group.add(group);
+    return { group, mesh: null, water: null, props: [], needsSurfaceUpdate: false };
+  }
+
+  recycleChunk(chunk) {
+    if (chunk.mesh) {
+      chunk.group.remove(chunk.mesh);
+      chunk.mesh.geometry.dispose();
+      chunk.mesh.material.dispose();
+    }
+    if (chunk.water) {
+      chunk.group.remove(chunk.water);
+      chunk.water.geometry.dispose();
+    }
+    chunk.mesh = null;
+    chunk.water = null;
+    chunk.needsSurfaceUpdate = false;
+    for (const prop of chunk.props) {
+      chunk.group.remove(prop);
+    }
+    chunk.props = [];
+    chunk.group.visible = false;
+    this.chunkPool.push(chunk);
+  }
+
+  populateChunk(chunk, chunkX, chunkZ) {
+    const keySeed = chunkX * 92821 + chunkZ * 68917;
+    const resolution = this.config.resolution;
+    const geometry = new THREE.PlaneGeometry(this.chunkSize, this.chunkSize, resolution, resolution);
+    geometry.rotateX(-Math.PI / 2);
+    const position = geometry.attributes.position;
+    const colorArray = new Float32Array(position.count * 3);
+    const baseColors = new Float32Array(position.count * 3);
+    const color = new THREE.Color();
+
+    for (let i = 0; i < position.count; i += 1) {
+      const localX = position.getX(i);
+      const localZ = position.getZ(i);
+      const worldX = localX + chunkX * this.chunkSize;
+      const worldZ = localZ + chunkZ * this.chunkSize;
+      const sample = this.getSurfaceSample(worldX, worldZ);
+      position.setY(i, sample.height);
+
+      const weights = this.getBiomeWeights(worldX, worldZ);
+      color.setRGB(0, 0, 0);
+      for (let index = 0; index < BIOME_COLOR_LIST.length; index += 1) {
+        const biomeColor = BIOME_COLOR_LIST[index];
+        color.r += biomeColor.r * weights[index];
+        color.g += biomeColor.g * weights[index];
+        color.b += biomeColor.b * weights[index];
+      }
+
+      const roadBlend = 1 - smoothstep(sample.road.width * 0.5, sample.road.width * 2.4, sample.roadDistance);
+      if (roadBlend > 0) {
+        color.lerp(ROAD_TINT, roadBlend * 0.88);
+      }
+
+      if (sample.river.active) {
+        const riverDistance = Math.abs(worldX - sample.river.center);
+        const riverBlend = 1 - smoothstep(sample.river.width * 0.4, sample.river.width * 1.25, riverDistance);
+        if (riverBlend > 0) {
+          color.lerp(RIVER_TINT, riverBlend * 0.72);
+        }
+      }
+
+      if (sample.townFactor > 0.4 && sample.roadDistance > sample.road.width * 1.3) {
+        color.lerp(TOWN_TINT, sample.townFactor * 0.12);
+      }
+
+      const vegetation = this.noise.fractal2D(worldX * 0.016, worldZ * 0.016, 2, 0.5, 2);
+      color.offsetHSL(0, 0, vegetation * 0.03);
+
+      baseColors[i * 3] = color.r;
+      baseColors[i * 3 + 1] = color.g;
+      baseColors[i * 3 + 2] = color.b;
+    }
+
+    geometry.computeVertexNormals();
+    geometry.setAttribute('color', new THREE.BufferAttribute(colorArray, 3));
+
+    const material = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.96,
+      metalness: 0.03
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = true;
+    mesh.position.set(chunkX * this.chunkSize, 0, chunkZ * this.chunkSize);
+    mesh.userData.baseColors = baseColors;
+    this.applySurfaceToMesh(mesh, this.surfaceState);
+
+    if (chunk.mesh) {
+      chunk.group.remove(chunk.mesh);
+      chunk.mesh.geometry.dispose();
+      chunk.mesh.material.dispose();
+    }
+    chunk.mesh = mesh;
+    chunk.group.add(mesh);
+    chunk.needsSurfaceUpdate = false;
+
+    if (chunk.water) {
+      chunk.group.remove(chunk.water);
+      chunk.water.geometry.dispose();
+    }
+    chunk.water = this.createRiverMesh(chunkX, chunkZ);
+    if (chunk.water) {
+      chunk.group.add(chunk.water);
+    }
+
+    for (const prop of chunk.props) {
+      chunk.group.remove(prop);
+    }
+    chunk.props = this.createChunkProps(chunkX, chunkZ, keySeed);
+    chunk.props.forEach((prop) => chunk.group.add(prop));
+  }
+
+  createRiverMesh(chunkX, chunkZ) {
+    const startZ = chunkZ * this.chunkSize - this.chunkSize * 0.5;
+    const endZ = startZ + this.chunkSize;
+    const testRiver = this.getRiverInfo(startZ + this.chunkSize * 0.5);
+    if (!testRiver.active) {
+      return null;
+    }
+
+    const segments = this.quality === 'high' ? 18 : 10;
+    const positions = [];
+    const indices = [];
+    let activeRows = 0;
+
+    for (let i = 0; i <= segments; i += 1) {
+      const z = THREE.MathUtils.lerp(startZ, endZ, i / segments);
+      const river = this.getRiverInfo(z);
+      if (!river.active) {
+        continue;
+      }
+      const left = river.center - river.width * 0.45;
+      const right = river.center + river.width * 0.45;
+      const waterY = river.waterLevel + 0.16;
+      positions.push(left, waterY, z, right, waterY, z);
+      if (activeRows > 0) {
+        const row = activeRows - 1;
+        const a = row * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, c, b, b, c, d);
+      }
+      activeRows += 1;
+    }
+
+    if (activeRows < 2) {
+      return null;
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+
+    const river = new THREE.Mesh(geometry, this.waterMaterial);
+    river.receiveShadow = true;
+
+    const line = new THREE.Mesh(
+      new THREE.TubeGeometry(
+        new THREE.CatmullRomCurve3(
+          Array.from({ length: activeRows }, (_, index) => {
+            const offset = index * 6;
+            return new THREE.Vector3(
+              (positions[offset] + positions[offset + 3]) * 0.5,
+              positions[offset + 1] + 0.02,
+              positions[offset + 2]
+            );
+          })
+        ),
+        Math.max(activeRows * 2, 12),
+        0.08,
+        6,
+        false
+      ),
+      this.waterLineMaterial
+    );
+    river.add(line);
+    return river;
+  }
+
+  applySurfaceToMesh(mesh, surfaceState) {
+    const baseColors = mesh.userData.baseColors;
+    const colors = mesh.geometry.attributes.color.array;
+    const wetMultiplier = 1 - surfaceState.wetness * 0.18;
+    const snowBlend = surfaceState.snow * 0.45;
+    const snowKeep = 1 - snowBlend;
+    for (let i = 0; i < baseColors.length; i += 3) {
+      const baseR = baseColors[i] * wetMultiplier;
+      const baseG = baseColors[i + 1] * wetMultiplier;
+      const baseB = baseColors[i + 2] * wetMultiplier;
+      colors[i] = baseR * snowKeep + SNOW_TINT.r * snowBlend;
+      colors[i + 1] = baseG * snowKeep + SNOW_TINT.g * snowBlend;
+      colors[i + 2] = baseB * snowKeep + SNOW_TINT.b * snowBlend;
+    }
+
+    mesh.geometry.attributes.color.needsUpdate = true;
+    mesh.material.roughness = 0.96 - surfaceState.wetness * 0.28;
+    mesh.material.metalness = 0.03 + surfaceState.wetness * 0.08;
+  }
+
+  applySurfaceState(surfaceState) {
+    this.surfaceState = { ...surfaceState };
+    for (const [, chunk] of this.activeChunks) {
+      chunk.needsSurfaceUpdate = true;
+    }
+  }
+
+  createChunkProps(chunkX, chunkZ, seedBase) {
+    const props = [];
+    const chunkCenterZ = chunkZ * this.chunkSize;
+    const townBoost = this.getTownFactor(chunkCenterZ);
+    const propCount = Math.floor((12 + seededRandom(seedBase) * 10) * this.config.propDensity * (1 + townBoost * 1.4));
+
+    for (let i = 0; i < propCount; i += 1) {
+      const seed = seedBase * 97 + i * 13.7;
+      const localX = (seededRandom(seed) - 0.5) * this.chunkSize;
+      const localZ = (seededRandom(seed + 2) - 0.5) * this.chunkSize;
+      const worldX = localX + chunkX * this.chunkSize;
+      const worldZ = localZ + chunkZ * this.chunkSize;
+      const sample = this.getSurfaceSample(worldX, worldZ);
+
+      if (sample.roadDistance < sample.road.width * 1.6) {
+        continue;
+      }
+      if (sample.river.active && Math.abs(worldX - sample.river.center) < sample.river.width * 1.25) {
+        continue;
+      }
+
+      const roll = seededRandom(seed + 4);
+      let prop;
+
+      if (sample.townFactor > 0.55 && sample.roadDistance < sample.road.width * 5.5) {
+        prop = roll > 0.15 ? this.createBuildingProp(seed) : this.createPoleProp(seed, 0x6d7278);
+      } else if (sample.biome === 'grasslands') {
+        prop = roll > 0.72 ? this.createRockProp(seed) : this.createTreeProp(seed, 0x4d7f34, 0x82694e);
+      } else if (sample.biome === 'desert') {
+        prop = roll > 0.6 ? this.createPoleProp(seed, 0x98855e) : this.createRockProp(seed, 0xb9945f);
+      } else if (sample.biome === 'snow') {
+        prop = roll > 0.55 ? this.createTreeProp(seed, 0x6f89a5, 0x7f7565, true) : this.createRockProp(seed, 0xb9c4cf);
+      } else if (sample.biome === 'mountains') {
+        prop = roll > 0.64 ? this.createTreeProp(seed, 0x486946, 0x66594a) : this.createRockProp(seed, 0x6f6b66);
+      } else {
+        prop = roll > 0.82 ? this.createBuildingProp(seed) : this.createPoleProp(seed);
+      }
+
+      prop.position.set(worldX, sample.height + (prop.userData.groundOffset || 0), worldZ);
+      const yaw = seededRandom(seed + 8) * Math.PI * 2;
+      if (sample.townFactor > 0.55 && sample.roadDistance < sample.road.width * 5.5 && prop.userData.keepUpright) {
+        setUprightOrientation(prop, yaw);
+      } else {
+        orientAlongNormal(prop, sample.normal);
+        prop.rotateY(yaw);
+      }
+      this.applyPropShadowState(prop);
+      props.push(prop);
+    }
+
+    for (const laneSide of [-1, 1]) {
+      const start = Math.floor(((chunkZ * this.chunkSize) - 30) / 24) * 24;
+      for (let roadZ = start; roadZ < chunkZ * this.chunkSize + this.chunkSize / 2 + 30; roadZ += 24) {
+        const seed = seedBase * 113 + roadZ * 0.43 + laneSide * 2.7;
+        if (seededRandom(seed) < 0.42) {
+          continue;
+        }
+        const road = this.getRoadInfo(roadZ);
+        const x = road.center + laneSide * (road.width + 3.8);
+        const sample = this.getSurfaceSample(x, roadZ);
+        const pole = road.townFactor > 0.48 ? this.createStreetLight(seed) : this.createPoleProp(seed, 0x686d72);
+        pole.position.set(x, sample.height + (pole.userData.groundOffset || 0), roadZ);
+        if (pole.userData.keepUpright) {
+          setUprightOrientation(pole, 0);
+        } else {
+          orientAlongNormal(pole, sample.normal);
+        }
+        this.applyPropShadowState(pole);
+        props.push(pole);
+      }
+    }
+
+    if (townBoost > 0.38) {
+      this.addTownRows(props, chunkX, chunkZ, seedBase, townBoost);
+    }
+
+    return props;
+  }
+
+  addTownRows(props, chunkX, chunkZ, seedBase, townBoost) {
+    const start = Math.floor((chunkZ * this.chunkSize - this.chunkSize * 0.5) / 18) * 18;
+    const end = chunkZ * this.chunkSize + this.chunkSize * 0.5 + 18;
+    for (let roadZ = start; roadZ < end; roadZ += 18) {
+      const road = this.getRoadInfo(roadZ);
+      if (road.townFactor < 0.45) {
+        continue;
+      }
+      for (const side of [-1, 1]) {
+        const seed = seedBase * 173 + roadZ * 0.91 + side * 19.7;
+        const frontageOffset = road.width + 7.5 + seededRandom(seed) * 4.8;
+        const x = road.center + side * frontageOffset;
+        const sample = this.getSurfaceSample(x, roadZ);
+        if (sample.river.active && Math.abs(x - sample.river.center) < sample.river.width * 1.5) {
+          continue;
+        }
+
+        const building = this.createBuildingProp(seed, road.townFactor);
+        building.position.set(x, sample.height, roadZ);
+        setUprightOrientation(
+          building,
+          (side < 0 ? Math.PI / 2 : -Math.PI / 2) + (seededRandom(seed + 2) - 0.5) * 0.18
+        );
+        this.applyPropShadowState(building);
+        props.push(building);
+
+        if (seededRandom(seed + 4) > 0.32) {
+          const light = this.createStreetLight(seed + 5);
+          const lightX = road.center + side * (road.width + 3.9);
+          const lightSample = this.getSurfaceSample(lightX, roadZ + 6);
+          light.position.set(lightX, lightSample.height, roadZ + 6);
+          setUprightOrientation(light, 0);
+          this.applyPropShadowState(light);
+          props.push(light);
+        }
+
+        if (seededRandom(seed + 7) > 0.52) {
+          const extraX = road.center + side * (frontageOffset + 3.2);
+          const extraSample = this.getSurfaceSample(extraX, roadZ + 5);
+          const extraBuilding = this.createBuildingProp(seed + 8, townBoost * 0.9);
+          extraBuilding.position.set(extraX, extraSample.height, roadZ + 5);
+          setUprightOrientation(
+            extraBuilding,
+            (side < 0 ? Math.PI / 2 : -Math.PI / 2) + (seededRandom(seed + 9) - 0.5) * 0.15
+          );
+          this.applyPropShadowState(extraBuilding);
+          props.push(extraBuilding);
+        }
+      }
+    }
+  }
+
+  createPropGeometryCache() {
+    return {
+      trunk: new THREE.CylinderGeometry(0.12, 0.18, 1.6, 8),
+      cone: new THREE.ConeGeometry(0.85, 1.9, 10),
+      rock: new THREE.DodecahedronGeometry(0.55, 0),
+      pole: new THREE.CylinderGeometry(0.06, 0.08, 3.2, 8),
+      building: new THREE.BoxGeometry(2.2, 4.6, 2.2),
+      snowCap: new THREE.SphereGeometry(0.55, 8, 8),
+      farRock: new THREE.BoxGeometry(0.9, 0.6, 0.8),
+      poleArm: new THREE.BoxGeometry(0.9, 0.08, 0.08),
+      farPole: new THREE.CylinderGeometry(0.05, 0.07, 3.1, 6),
+      lamp: new THREE.SphereGeometry(0.14, 8, 8),
+      roof: new THREE.BoxGeometry(2.35, 0.22, 2.35),
+      awning: new THREE.BoxGeometry(1.8, 0.12, 0.55),
+      farBuilding: new THREE.BoxGeometry(2, 3.2, 2)
+    };
+  }
+
+  getPropMaterial(key, factory) {
+    if (!this.propMaterials.has(key)) {
+      this.propMaterials.set(key, factory());
+    }
+    return this.propMaterials.get(key);
+  }
+
+  applyPropShadowState(object) {
+    object.traverse((child) => {
+      if (child.isMesh) {
+        child.castShadow = this.enablePropShadows;
+        child.receiveShadow = this.enablePropShadows;
+      }
+    });
+  }
+
+  createLOD(nearObject, farObject) {
+    const lod = new THREE.LOD();
+    lod.addLevel(nearObject, 0);
+    lod.addLevel(farObject, 60);
+    lod.frustumCulled = true;
+    return lod;
+  }
+
+  createTreeProp(seed, foliageColor, trunkColor, snowy = false) {
+    const heightScale = 0.8 + seededRandom(seed + 0.3) * 1.1;
+    const trunkMaterial = this.getPropMaterial(`trunk:${trunkColor}`, () => (
+      new THREE.MeshStandardMaterial({ color: trunkColor, roughness: 0.95 })
+    ));
+    const leafMaterial = this.getPropMaterial(`leaf:${foliageColor}:${snowy ? 'snow' : 'plain'}`, () => (
+      new THREE.MeshStandardMaterial({
+        color: foliageColor,
+        roughness: snowy ? 0.8 : 0.96,
+        metalness: snowy ? 0.03 : 0
+      })
+    ));
+
+    const near = new THREE.Group();
+    const trunk = new THREE.Mesh(this.propGeo.trunk, trunkMaterial);
+    trunk.scale.setScalar(heightScale);
+    trunk.position.y = 0.85 * heightScale;
+    trunk.castShadow = true;
+    near.add(trunk);
+
+    const cone = new THREE.Mesh(this.propGeo.cone, leafMaterial);
+    cone.scale.set(1.1 * heightScale, 1.35 * heightScale, 1.1 * heightScale);
+    cone.position.y = 2.15 * heightScale;
+    cone.castShadow = true;
+    near.add(cone);
+
+    if (snowy) {
+      const cap = new THREE.Mesh(
+        this.propGeo.snowCap,
+        this.getPropMaterial('snowCap', () => new THREE.MeshStandardMaterial({ color: 0xf6f7fc, roughness: 0.8 }))
+      );
+      cap.position.y = 2.9 * heightScale;
+      near.add(cap);
+    }
+
+    const far = new THREE.Mesh(
+      new THREE.ConeGeometry(0.9 * heightScale, 2.8 * heightScale, 6),
+      leafMaterial
+    );
+    far.position.y = 1.4 * heightScale;
+    far.castShadow = true;
+
+    const lod = this.createLOD(near, far);
+    lod.userData.groundOffset = 0;
+    lod.userData.keepUpright = true;
+    return lod;
+  }
+
+  createRockProp(seed, color = 0x7b756b) {
+    const material = this.getPropMaterial(`rock:${color}`, () => (
+      new THREE.MeshStandardMaterial({ color, roughness: 0.96 })
+    ));
+    const near = new THREE.Mesh(this.propGeo.rock, material);
+    near.scale.set(
+      1 + seededRandom(seed) * 0.8,
+      0.7 + seededRandom(seed + 2) * 0.4,
+      0.9 + seededRandom(seed + 3) * 0.5
+    );
+    near.position.y = 0.52 * near.scale.y;
+    near.castShadow = true;
+    const far = new THREE.Mesh(this.propGeo.farRock, material);
+    far.position.y = 0.3;
+    far.castShadow = true;
+    const lod = this.createLOD(near, far);
+    lod.userData.groundOffset = 0;
+    return lod;
+  }
+
+  createPoleProp(seed, color = 0x7b7f84) {
+    const material = this.getPropMaterial(`pole:${color}`, () => (
+      new THREE.MeshStandardMaterial({ color, roughness: 0.84, metalness: 0.2 })
+    ));
+    const near = new THREE.Group();
+    const post = new THREE.Mesh(this.propGeo.pole, material);
+    post.position.y = 1.6;
+    post.castShadow = true;
+    near.add(post);
+    const arm = new THREE.Mesh(this.propGeo.poleArm, material);
+    arm.position.set(0.3, 3.05, 0);
+    arm.castShadow = true;
+    near.add(arm);
+    const far = new THREE.Mesh(this.propGeo.farPole, material);
+    far.position.y = 1.55;
+    far.castShadow = true;
+    const lod = this.createLOD(near, far);
+    lod.userData.groundOffset = 0;
+    lod.userData.keepUpright = true;
+    return lod;
+  }
+
+  createStreetLight(seed) {
+    const lod = this.createPoleProp(seed, 0x7f837f);
+    const lamp = new THREE.Mesh(
+      this.propGeo.lamp,
+      this.getPropMaterial('streetLamp', () => (
+        new THREE.MeshStandardMaterial({ color: 0xffe8a0, emissive: 0xffcf65, emissiveIntensity: 0.8 })
+      ))
+    );
+    lamp.position.set(0.68, 3.04, 0);
+    lod.children[0].add(lamp);
+    return lod;
+  }
+
+  createBuildingProp(seed, density = 0.6) {
+    const material = this.getPropMaterial('buildingBase', () => (
+      new THREE.MeshStandardMaterial({ color: 0xb7afa4, roughness: 0.88 })
+    ));
+    const near = new THREE.Group();
+    const base = new THREE.Mesh(this.propGeo.building, material);
+    const width = 0.8 + seededRandom(seed) * (1.2 + density * 1.3);
+    const height = 0.9 + seededRandom(seed + 2) * (1.4 + density * 1.8);
+    const depth = 0.8 + seededRandom(seed + 3) * (1.0 + density * 0.9);
+    base.scale.set(width, height, depth);
+    base.position.y = height * 2.3;
+    base.castShadow = true;
+    near.add(base);
+
+    const roof = new THREE.Mesh(
+      this.propGeo.roof,
+      this.getPropMaterial('buildingRoof', () => new THREE.MeshStandardMaterial({ color: 0x59554f, roughness: 0.94 }))
+    );
+    roof.scale.set(width * 1.02, 1, depth * 1.02);
+    roof.position.y = base.position.y + 2.35 * height;
+    roof.castShadow = true;
+    near.add(roof);
+
+    if (seededRandom(seed + 4) > 0.38) {
+      const awning = new THREE.Mesh(
+        this.propGeo.awning,
+        this.getPropMaterial('buildingAwning', () => new THREE.MeshStandardMaterial({ color: 0x9f4e33, roughness: 0.82 }))
+      );
+      awning.scale.x = width * 0.85;
+      awning.position.set(0, base.position.y - 0.6 * height, depth * 1.18);
+      awning.castShadow = true;
+      near.add(awning);
+    }
+
+    const far = new THREE.Mesh(this.propGeo.farBuilding, material);
+    far.scale.set(width, Math.max(0.9, height * 1.1), depth);
+    far.position.y = 1.6 * far.scale.y;
+    far.castShadow = true;
+    const lod = this.createLOD(near, far);
+    lod.userData.groundOffset = 0;
+    return lod;
+  }
+
+  getRoadQuaternion(z, normal = null) {
+    const road = this.getRoadInfo(z);
+    const up = normal || this.getSurfaceSample(road.center, z).normal;
+    return createRoadQuaternion(road.tangent, up);
+  }
+}
