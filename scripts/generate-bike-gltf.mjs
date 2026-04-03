@@ -178,12 +178,13 @@ function createRider() {
   torsoPivot.rotation.x = 0.22;
   rider.add(torsoPivot);
 
-  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.7, 0.3), cloth);
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 0.38, 12, 16), cloth);
   torso.position.set(0, 0.28, 0.16);
   torso.castShadow = true;
   torsoPivot.add(torso);
 
-  const chest = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.22, 0.24), paint);
+  const chest = new THREE.Mesh(new THREE.CapsuleGeometry(0.18, 0.18, 10, 16), paint);
+  chest.scale.set(1.1, 0.8, 1.2);
   chest.position.set(0, 0.32, 0.2);
   chest.castShadow = true;
   torsoPivot.add(chest);
@@ -212,29 +213,29 @@ function createRider() {
   for (const side of [-1, 1]) {
     const shoulder = new THREE.Group();
     shoulder.name = side < 0 ? 'riderUpperArmL' : 'riderUpperArmR';
-    shoulder.position.set(side * 0.27, 0.47, 0.42);
-    shoulder.rotation.z = side * 0.72;
-    shoulder.rotation.x = -1.42;
+    shoulder.position.set(side * 0.23, 0.47, 0.20); // Moved back in Z
+    shoulder.rotation.z = side * 0.52;
+    shoulder.rotation.x = -1.25; // Adjusted since we moved Z back
     torsoPivot.add(shoulder);
 
-    const upperArm = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.06, 0.42, 8), cloth);
-    upperArm.position.y = -0.21;
+    const upperArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.06, 0.36, 10, 16), cloth);
+    upperArm.position.y = -0.18;
     upperArm.castShadow = true;
     shoulder.add(upperArm);
 
     const forearm = new THREE.Group();
     forearm.name = side < 0 ? 'riderForearmL' : 'riderForearmR';
-    forearm.position.set(0, -0.37, 0.02);
-    forearm.rotation.x = -0.44;
+    forearm.position.set(0, -0.36, 0.02);
+    forearm.rotation.x = -0.38;
     shoulder.add(forearm);
 
-    const forearmMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.05, 0.38, 8), cloth);
-    forearmMesh.position.y = -0.19;
+    const forearmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.05, 0.34, 10, 16), cloth);
+    forearmMesh.position.y = -0.17;
     forearmMesh.castShadow = true;
     forearm.add(forearmMesh);
 
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), skin);
-    hand.position.set(0, -0.35, 0.02);
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), skin);
+    hand.position.set(0, -0.34, 0.02);
     forearm.add(hand);
 
     const hip = new THREE.Group();
@@ -244,28 +245,31 @@ function createRider() {
     hip.rotation.z = side * 0.14;
     rider.add(hip);
 
-    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.09, 0.54, 8), cloth);
-    thigh.position.y = -0.27;
+    const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.09, 0.42, 12, 16), cloth);
+    thigh.position.y = -0.21;
     thigh.castShadow = true;
     hip.add(thigh);
 
     const knee = new THREE.Group();
     knee.name = side < 0 ? 'riderCalfL' : 'riderCalfR';
-    knee.position.set(0.02 * side, -0.5, 0.04);
+    knee.position.set(0.02 * side, -0.42, 0.04);
     knee.rotation.x = -1.02;
     knee.rotation.z = side * -0.06;
     hip.add(knee);
 
-    const calf = new THREE.Mesh(new THREE.CylinderGeometry(0.072, 0.074, 0.46, 8), dark);
-    calf.position.y = -0.23;
+    const calf = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.36, 10, 16), dark);
+    calf.position.y = -0.18;
     calf.castShadow = true;
     knee.add(calf);
 
-    const boot = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.09, 0.3), dark);
-    boot.position.set(0.02, -0.44, -0.02);
-    boot.rotation.x = 0.18;
+    const bootGroup = new THREE.Group();
+    bootGroup.position.set(0.02, -0.36, -0.02);
+    bootGroup.rotation.x = 0.18;
+    const boot = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.18, 10, 16), dark);
+    boot.rotation.x = Math.PI / 2;
     boot.castShadow = true;
-    knee.add(boot);
+    bootGroup.add(boot);
+    knee.add(bootGroup);
   }
 
   return rider;
