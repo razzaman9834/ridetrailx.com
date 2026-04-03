@@ -255,6 +255,37 @@ class GameApp {
       weatherState = this.weather.getState();
       this.bike.update(dt, input, this.terrain, weatherState, this.sceneManager.daylight ?? 1);
       this.traffic.update(dt, this.bike.position, this.terrain);
+
+      // Traffic Collision Detection
+      this.traffic.vehicles.forEach(vehicle => {
+        if (vehicle.group.position.lengthSq() === 0) return;
+        const localBikePos = this.bike.position.clone();
+        vehicle.group.worldToLocal(localBikePos);
+        
+        const halfWidth = 1.4;
+        const halfLength = 2.6;
+        
+        if (Math.abs(localBikePos.x) < halfWidth && Math.abs(localBikePos.z) < halfLength && localBikePos.y > -1 && localBikePos.y < 3) {
+          const penX = halfWidth - Math.abs(localBikePos.x);
+          const penZ = halfLength - Math.abs(localBikePos.z);
+          
+          if (penX < penZ) {
+            // Side collision
+            localBikePos.x += (Math.sign(localBikePos.x) || 1) * penX;
+            this.bike.speed *= 0.95; 
+          } else {
+            // Rear/Front collision
+            localBikePos.z += (Math.sign(localBikePos.z) || 1) * penZ;
+            this.bike.speed = Math.max(3, this.bike.speed * 0.3 - 10);
+            this.bike.nitro = 0;
+          }
+          
+          vehicle.group.localToWorld(localBikePos);
+          this.bike.position.copy(localBikePos);
+          this.bike.shake = Math.max(this.bike.shake, 1.8);
+          this.bike.root.position.copy(this.bike.position);
+        }
+      });
       this.sceneManager.update(dt, this.bike, weatherState);
       this.audio.update({
         speed: this.bike.speed,
