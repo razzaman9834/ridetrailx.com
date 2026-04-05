@@ -86,11 +86,11 @@ class GameApp {
     });
     this.ui.setWelcomeVisible(true);
     this.updateUI(true);
-    
+
     // Gamification layer init
     this.gamification = new GamificationManager(this);
     this.gamification.init();
-    
+
     requestAnimationFrame(this.boundAnimate);
   }
 
@@ -116,7 +116,7 @@ class GameApp {
     this.settings.routeProfile = this.terrain.routeProfile;
     this.settings.trafficDensity = this.traffic.density;
     this.settings.headlightMode = this.bike.headlightMode;
-    this.settings.gameMode = this.settings.gameMode || 'challenge';
+    this.settings.gameMode = this.settings.gameMode || 'free-run';
     this.settings.autopilot = Boolean(this.settings.autopilot);
     this.settings.showHud = Boolean(this.settings.showHud);
     this.settings.paused = this.paused;
@@ -146,7 +146,7 @@ class GameApp {
       this.bike.reset(this.terrain, 0);
       this.traffic.reset();
       this.hasActiveRun = true;
-      
+
       // Safety: Force autopilot off for challenge mode
       if (this.settings.gameMode === 'challenge') {
         this.settings.autopilot = false;
@@ -252,7 +252,7 @@ class GameApp {
     this.runStats.distance += (this.bike.getSpeedKmh() * dt) / 3600;
     this.records.bestTime = Math.max(this.records.bestTime, this.runStats.time);
     this.records.bestDistance = Math.max(this.records.bestDistance, this.runStats.distance);
-    
+
     if (this.gamification) {
       this.gamification.onScoreUpdate(this.runStats.distance);
     }
@@ -292,35 +292,35 @@ class GameApp {
         const dx = vehicle.group.position.x - this.bike.position.x;
         const dz = vehicle.group.position.z - this.bike.position.z;
         const distSq = (dx * dx) + (dz * dz);
-        
+
         if (distSq < 4.5) { // Hit
-           // Physical bounce response: Push bike away from the car
-           const dist = Math.sqrt(distSq) || 1;
-           this.bike.position.x -= (dx / dist) * 1.8;
-           this.bike.position.z -= (dz / dist) * 1.8;
-           this.bike.speed = Math.min(this.bike.speed, 8); // drastically drop speed
-           this.bike.shake = 4; // reduced camera shake
+          // Physical bounce response: Push bike away from the car
+          const dist = Math.sqrt(distSq) || 1;
+          this.bike.position.x -= (dx / dist) * 1.8;
+          this.bike.position.z -= (dz / dist) * 1.8;
+          this.bike.speed = Math.min(this.bike.speed, 8); // drastically drop speed
+          this.bike.shake = 4; // reduced camera shake
 
-           // If in Challenge mode, it's Game Over
-           if (this.settings.gameMode !== 'free-run') {
-             this.bike.speed = 0;
-             this.paused = true;
-             this.menuVisible = true;
-             this.ui.setWelcomeVisible(true);
-             this.hasActiveRun = false; 
+          // If in Challenge mode, it's Game Over
+          if (this.settings.gameMode !== 'free-run') {
+            this.bike.speed = 0;
+            this.paused = true;
+            this.menuVisible = true;
+            this.ui.setWelcomeVisible(true);
+            this.hasActiveRun = false;
 
-             if (this.gamification) {
-               this.gamification.onGameOver(this.runStats, this.records);
-             }
-             
-             this.ui.syncMenu({
-                settings: this.settings,
-                records: this.records,
-                hasActiveRun: false
-             });
-             this.persistSettings();
-           }
-           break;
+            if (this.gamification) {
+              this.gamification.onGameOver(this.runStats, this.records);
+            }
+
+            this.ui.syncMenu({
+              settings: this.settings,
+              records: this.records,
+              hasActiveRun: false
+            });
+            this.persistSettings();
+          }
+          break;
         }
       }
 
@@ -347,12 +347,12 @@ class GameApp {
       this.bike.shiftOrigin(offset);
       this.traffic.shiftOrigin(offset);
       this.terrain.shiftOrigin(offset);
-      
+
       // Shift camera state internals
       this.sceneManager.cameraPosition.z -= offset;
       this.sceneManager.cameraTargetPosition.z -= offset;
       this.sceneManager.cameraLook.z -= offset;
-      
+
       console.log(`Floating origin shift: ${offset.toFixed(2)}`);
     }
   }
