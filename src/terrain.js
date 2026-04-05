@@ -69,16 +69,17 @@ export class TerrainManager {
     this.propGeo = this.createPropGeometryCache();
     this.propMaterials = new Map();
     this.waterMaterial = new THREE.MeshPhysicalMaterial({
-      color: 0x3d79a3,
-      emissive: 0x153447,
-      emissiveIntensity: 0.18,
+      color: 0x2e6f9a,
+      emissive: 0x092e42,
+      emissiveIntensity: 0.2,
       transparent: true,
-      opacity: 0.84,
-      roughness: 0.1,
-      metalness: 0.08,
-      clearcoat: 0.72,
-      clearcoatRoughness: 0.18,
-      transmission: 0.08
+      opacity: 0.85,
+      roughness: 0.02,
+      metalness: 0.15,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.08,
+      depthWrite: false,
+      side: THREE.DoubleSide
     });
     this.waterLineMaterial = new THREE.MeshStandardMaterial({
       color: 0x7bc2ef,
