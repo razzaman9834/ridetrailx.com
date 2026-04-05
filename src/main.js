@@ -13,6 +13,7 @@ import {
   loadRecords,
   commitRunToRecords
 } from './storage.js';
+import { GamificationManager } from './gamification.js';
 
 class GameApp {
   constructor(root) {
@@ -85,6 +86,11 @@ class GameApp {
     });
     this.ui.setWelcomeVisible(true);
     this.updateUI(true);
+    
+    // Gamification layer init
+    this.gamification = new GamificationManager(this);
+    this.gamification.init();
+    
     requestAnimationFrame(this.boundAnimate);
   }
 
@@ -110,6 +116,7 @@ class GameApp {
     this.settings.routeProfile = this.terrain.routeProfile;
     this.settings.trafficDensity = this.traffic.density;
     this.settings.headlightMode = this.bike.headlightMode;
+    this.settings.gameMode = this.settings.gameMode || 'challenge';
     this.settings.autopilot = Boolean(this.settings.autopilot);
     this.settings.showHud = Boolean(this.settings.showHud);
     this.settings.paused = this.paused;
@@ -123,11 +130,15 @@ class GameApp {
       weatherMode: preset.weatherMode,
       quality: preset.quality,
       trafficDensity: preset.trafficDensity,
+      gameMode: preset.gameMode,
       autopilot: preset.autopilot
     });
 
     if (restartRun && this.hasActiveRun && (this.runStats.time > 0 || this.runStats.distance > 0)) {
       this.records = commitRunToRecords(this.records, this.runStats);
+      if (this.gamification) {
+        this.gamification.onGameOver(this.runStats, this.records);
+      }
     }
 
     if (restartRun || !this.hasActiveRun) {
@@ -135,6 +146,15 @@ class GameApp {
       this.bike.reset(this.terrain, 0);
       this.traffic.reset();
       this.hasActiveRun = true;
+      
+      // Safety: Force autopilot off for challenge mode
+      if (this.settings.gameMode === 'challenge') {
+        this.settings.autopilot = false;
+      }
+
+      if (this.gamification) {
+        this.gamification.onGameStart();
+      }
     }
 
     this.menuVisible = false;
@@ -208,6 +228,11 @@ class GameApp {
   }
 
   toggleAutopilot() {
+    if (this.settings.gameMode === 'challenge') {
+      this.settings.autopilot = false;
+      console.warn("Autopilot is disabled in Challenge Mode.");
+      return;
+    }
     this.settings.autopilot = !this.settings.autopilot;
     this.persistSettings();
   }
@@ -227,6 +252,10 @@ class GameApp {
     this.runStats.distance += (this.bike.getSpeedKmh() * dt) / 3600;
     this.records.bestTime = Math.max(this.records.bestTime, this.runStats.time);
     this.records.bestDistance = Math.max(this.records.bestDistance, this.runStats.distance);
+    
+    if (this.gamification) {
+      this.gamification.onScoreUpdate(this.runStats.distance);
+    }
   }
 
   animate(now) {
@@ -245,6 +274,8 @@ class GameApp {
     if (this.controls.consumeAction('hud')) this.toggleHud();
     if (this.controls.consumeAction('menu')) this.toggleMenu();
 
+    this.checkFloatingOrigin();
+
     let weatherState = this.weather.getState();
 
     if (!this.paused && !this.menuVisible) {
@@ -256,36 +287,43 @@ class GameApp {
       this.bike.update(dt, input, this.terrain, weatherState, this.sceneManager.daylight ?? 1);
       this.traffic.update(dt, this.bike.position, this.terrain);
 
-      // Traffic Collision Detection
-      this.traffic.vehicles.forEach(vehicle => {
-        if (vehicle.group.position.lengthSq() === 0) return;
-        const localBikePos = this.bike.position.clone();
-        vehicle.group.worldToLocal(localBikePos);
+      // Real-World Collision Check
+      for (const vehicle of this.traffic.vehicles) {
+        const dx = vehicle.group.position.x - this.bike.position.x;
+        const dz = vehicle.group.position.z - this.bike.position.z;
+        const distSq = (dx * dx) + (dz * dz);
         
-        const halfWidth = 1.4;
-        const halfLength = 2.6;
-        
-        if (Math.abs(localBikePos.x) < halfWidth && Math.abs(localBikePos.z) < halfLength && localBikePos.y > -1 && localBikePos.y < 3) {
-          const penX = halfWidth - Math.abs(localBikePos.x);
-          const penZ = halfLength - Math.abs(localBikePos.z);
-          
-          if (penX < penZ) {
-            // Side collision
-            localBikePos.x += (Math.sign(localBikePos.x) || 1) * penX;
-            this.bike.speed *= 0.95; 
-          } else {
-            // Rear/Front collision
-            localBikePos.z += (Math.sign(localBikePos.z) || 1) * penZ;
-            this.bike.speed = Math.max(3, this.bike.speed * 0.3 - 10);
-            this.bike.nitro = 0;
-          }
-          
-          vehicle.group.localToWorld(localBikePos);
-          this.bike.position.copy(localBikePos);
-          this.bike.shake = Math.max(this.bike.shake, 1.8);
-          this.bike.root.position.copy(this.bike.position);
+        if (distSq < 4.5) { // Hit
+           // Physical bounce response: Push bike away from the car
+           const dist = Math.sqrt(distSq) || 1;
+           this.bike.position.x -= (dx / dist) * 1.8;
+           this.bike.position.z -= (dz / dist) * 1.8;
+           this.bike.speed = Math.min(this.bike.speed, 8); // drastically drop speed
+           this.bike.shake = 4; // reduced camera shake
+
+           // If in Challenge mode, it's Game Over
+           if (this.settings.gameMode !== 'free-run') {
+             this.bike.speed = 0;
+             this.paused = true;
+             this.menuVisible = true;
+             this.ui.setWelcomeVisible(true);
+             this.hasActiveRun = false; 
+
+             if (this.gamification) {
+               this.gamification.onGameOver(this.runStats, this.records);
+             }
+             
+             this.ui.syncMenu({
+                settings: this.settings,
+                records: this.records,
+                hasActiveRun: false
+             });
+             this.persistSettings();
+           }
+           break;
         }
-      });
+      }
+
       this.sceneManager.update(dt, this.bike, weatherState);
       this.audio.update({
         speed: this.bike.speed,
@@ -300,6 +338,23 @@ class GameApp {
     this.sceneManager.render();
     this.latestFrameState = weatherState;
     this.updateUI();
+  }
+
+  checkFloatingOrigin() {
+    const threshold = 5000;
+    if (Math.abs(this.bike.position.z) > threshold) {
+      const offset = this.bike.position.z;
+      this.bike.shiftOrigin(offset);
+      this.traffic.shiftOrigin(offset);
+      this.terrain.shiftOrigin(offset);
+      
+      // Shift camera state internals
+      this.sceneManager.cameraPosition.z -= offset;
+      this.sceneManager.cameraTargetPosition.z -= offset;
+      this.sceneManager.cameraLook.z -= offset;
+      
+      console.log(`Floating origin shift: ${offset.toFixed(2)}`);
+    }
   }
 
   updateUI(force = false) {
@@ -324,6 +379,7 @@ class GameApp {
       rpmNormalized: this.bike.getRpmNormalized(),
       muted: this.audio.muted,
       autopilot: this.settings.autopilot,
+      gameMode: this.settings.gameMode,
       showHud: this.settings.showHud,
       currentTime: this.runStats.time,
       currentDistance: this.runStats.distance,

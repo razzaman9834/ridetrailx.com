@@ -367,6 +367,12 @@ export class BikeSystem {
     }
   }
 
+  shiftOrigin(zOffset) {
+    this.position.z -= zOffset;
+    this.root.position.z -= zOffset;
+    if (this.debugArrow) this.debugArrow.position.z -= zOffset;
+  }
+
   reset(terrain, z = 0) {
     const snap = terrain.getRoadSnap(z, 0);
     this.position.set(snap.x, snap.height + 0.03, snap.z);

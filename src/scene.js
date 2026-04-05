@@ -37,17 +37,19 @@ export class SceneManager {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x8ec5f4);
-    this.scene.fog = new THREE.FogExp2(0x8fc0ea, 0.0014);
+    this.scene.fog = new THREE.FogExp2(0x8fc0ea, 0.0022); // Increased base fog to hide edges better
 
-    this.camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.1, 2200);
+
+    this.camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.1, 1500);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: quality === 'high',
-      powerPreference: 'high-performance'
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.15; // Increased exposure for more vibrance
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.shadowMap.autoUpdate = quality === 'high';
@@ -72,10 +74,10 @@ export class SceneManager {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    this.hemiLight = new THREE.HemisphereLight(0xd7eeff, 0x5a4d40, 1.1);
+    this.hemiLight = new THREE.HemisphereLight(0xdcf0ff, 0x5a6d50, 1.25);
     this.scene.add(this.hemiLight);
 
-    this.fillLight = new THREE.AmbientLight(0x6a84a8, 0.25);
+    this.fillLight = new THREE.AmbientLight(0x7aa4b8, 0.45);
     this.scene.add(this.fillLight);
 
     this.skyUniforms = {
@@ -85,7 +87,8 @@ export class SceneManager {
       sunDirection: { value: new THREE.Vector3(0.2, 0.9, 0.2) },
       horizonGlow: { value: 0.2 },
       offset: { value: 80 },
-      exponent: { value: 0.95 }
+      exponent: { value: 0.95 },
+      time: { value: 0 }
     };
 
     this.sky = new THREE.Mesh(
@@ -108,7 +111,26 @@ export class SceneManager {
           uniform float horizonGlow;
           uniform float offset;
           uniform float exponent;
+          uniform float time;
           varying vec3 vWorldPosition;
+          
+          float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+          float noise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            vec2 u = f*f*(3.0-2.0*f);
+            return mix(mix(hash(i + vec2(0.0,0.0)), hash(i + vec2(1.0,0.0)), u.x),
+                       mix(hash(i + vec2(0.0,1.0)), hash(i + vec2(1.0,1.0)), u.x), u.y);
+          }
+          float fbm(vec2 p) {
+             float f = 0.0;
+             f += 0.5000 * noise(p); p = p * 2.02;
+             f += 0.2500 * noise(p); p = p * 2.03;
+             f += 0.1250 * noise(p); p = p * 2.01;
+             f += 0.0625 * noise(p);
+             return f / 0.9375;
+          }
+
           void main() {
             vec3 dir = normalize(vWorldPosition + vec3(0.0, offset, 0.0));
             float h = dir.y;
@@ -117,9 +139,22 @@ export class SceneManager {
             float sunDisc = pow(sunAmount, 320.0);
             float sunHalo = pow(sunAmount, 12.0) * 0.45;
             float horizon = pow(1.0 - max(h, 0.0), 2.2) * horizonGlow;
+            
             vec3 sky = mix(bottomColor, topColor, factor);
             sky += sunColor * (sunDisc + sunHalo);
             sky = mix(sky, bottomColor * 1.08, horizon);
+            
+            if (dir.y > 0.05) {
+               vec2 cloudUV = dir.xz / (dir.y + 0.15) * 4.0;
+               cloudUV.x += time * 0.012;
+               cloudUV.y += time * 0.008;
+               float cloudNoise = fbm(cloudUV);
+               float cloudAmount = smoothstep(0.45, 0.85, cloudNoise);
+               cloudAmount *= smoothstep(0.05, 0.2, dir.y);
+               vec3 cloudColor = mix(vec3(1.0, 1.0, 1.0), sunColor, sunHalo * 0.6 + 0.1);
+               sky = mix(sky, cloudColor, cloudAmount * 0.85);
+            }
+            
             gl_FragColor = vec4(sky, 1.0);
           }
         `,
@@ -167,6 +202,7 @@ export class SceneManager {
   }
 
   update(dt, bike, weatherState) {
+    this.skyUniforms.time.value += dt;
     this.timeOfDay = (this.timeOfDay + dt * 0.045) % 24;
     const timeAngle = (this.timeOfDay / 24) * Math.PI * 2;
     const sunHeight = Math.sin(timeAngle - Math.PI / 2);
@@ -183,13 +219,13 @@ export class SceneManager {
       playerPos.z + sunZ * 160
     );
     this.sunLight.target.position.set(playerPos.x, 0, playerPos.z + 15);
-    this.sunLight.intensity = 0.22 + daylight * 1.35;
-    this.hemiLight.intensity = 0.28 + daylight * 0.95;
-    this.fillLight.intensity = 0.12 + daylight * 0.22;
+    this.sunLight.intensity = 0.35 + daylight * 1.45;
+    this.hemiLight.intensity = 0.38 + daylight * 1.05;
+    this.fillLight.intensity = 0.25 + daylight * 0.35;
 
     const rainTint = weatherState.rain * 0.3 + weatherState.fog * 0.15;
     const snowTint = weatherState.snow * 0.42;
-    const fogDensity = 0.0012 + weatherState.fog * 0.0022 + weatherState.snow * 0.0008;
+    const fogDensity = 0.0022 + weatherState.fog * 0.0025 + weatherState.snow * 0.0012;
 
     this.topDayColor.copy(SKY_TOP_DAY).lerp(SKY_TOP_NIGHT, 1 - daylight);
     this.topWeatherColor.copy(this.topDayColor).lerp(SKY_TOP_RAIN, rainTint);
