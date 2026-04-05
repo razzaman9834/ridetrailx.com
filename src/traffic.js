@@ -38,6 +38,13 @@ export class TrafficSystem {
     this.initialized = false;
   }
 
+  shiftOrigin(zOffset) {
+    this.vehicles.forEach((vehicle) => {
+      vehicle.z -= zOffset;
+      vehicle.group.position.z -= zOffset;
+    });
+  }
+
   initialize() {
     if (this.initialized || this.maxVehicles === 0) {
       return;

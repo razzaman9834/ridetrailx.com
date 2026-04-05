@@ -11,7 +11,7 @@ const BIOME_COLORS = {
   highway: new THREE.Color(0x556067)
 };
 const BIOME_COLOR_LIST = BIOME_NAMES.map((name) => BIOME_COLORS[name]);
-const ROAD_TINT = new THREE.Color(0x383a40);
+const ROAD_TINT = new THREE.Color(0x3a3c42); // deep rich highway asphalt
 const RIVER_TINT = new THREE.Color(0x4b7ca5);
 const TOWN_TINT = new THREE.Color(0x8c8d8b);
 const SNOW_TINT = new THREE.Color(0xf4f7fb);
@@ -57,6 +57,7 @@ export class TerrainManager {
 
     this.noise = new NoiseGenerator(17);
     this.chunkSize = 120;
+    this.originZ = 0; // Floating origin offset
     this.routeProfile = routeProfile;
     this.activeChunks = new Map();
     this.chunkPool = [];
@@ -85,6 +86,15 @@ export class TerrainManager {
       roughness: 0.4,
       metalness: 0.1
     });
+    this.roadLineMaterial = new THREE.MeshStandardMaterial({
+      color: 0xeeeeee,
+      roughness: 0.9,
+      metalness: 0.0,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      side: THREE.DoubleSide
+    });
     this.setQuality(quality);
   }
 
@@ -101,10 +111,10 @@ export class TerrainManager {
     this.quality = quality;
     this.enablePropShadows = quality === 'high';
     this.config = quality === 'high'
-      ? { resolution: 34, radius: 3, propDensity: 0.92 }
-      : { resolution: 18, radius: 2, propDensity: 0.42 };
+      ? { resolution: 34, radius: 6, propDensity: 0.92 }
+      : { resolution: 18, radius: 3, propDensity: 0.42 };
     this.chunkBuildVertexBudget = quality === 'high' ? 140 : 220;
-    this.chunkBuildFrameBudgetMs = quality === 'high' ? 3.5 : 5;
+    this.chunkBuildFrameBudgetMs = quality === 'high' ? 5.0 : 7.0;
     this.clearChunks();
   }
 
@@ -118,12 +128,46 @@ export class TerrainManager {
     this.currentChunkBuild = null;
   }
 
+  shiftOrigin(zOffset) {
+    const chunkShiftZ = Math.round(zOffset / this.chunkSize);
+    const actualShift = chunkShiftZ * this.chunkSize;
+    this.originZ += actualShift;
+
+    const nextChunks = new Map();
+    for (const [key, chunk] of this.activeChunks) {
+      const [cx, cz] = key.split(',').map(Number);
+      const nextKey = `${cx},${cz - chunkShiftZ}`;
+      
+      if (chunk.mesh) chunk.mesh.position.z -= actualShift;
+      if (chunk.water) chunk.water.position.z -= actualShift;
+      if (chunk.markings) chunk.markings.position.z -= actualShift;
+      
+      for (const prop of chunk.props) {
+        prop.position.z -= actualShift;
+      }
+      
+      nextChunks.set(nextKey, chunk);
+    }
+    this.activeChunks = nextChunks;
+
+    // Shift builder if active
+    if (this.currentChunkBuild) {
+      this.currentChunkBuild.chunkZ -= chunkShiftZ;
+      this.currentChunkBuild.key = `${this.currentChunkBuild.chunkX},${this.currentChunkBuild.chunkZ}`;
+    }
+
+    // Clear queue as it's easier than remapping
+    this.chunkQueue = [];
+    this.pendingChunkKeys.clear();
+  }
+
   getRoutePreset(z) {
     if (this.routeProfile !== 'random') {
       return this.routeProfile;
     }
 
-    const macro = this.noise.fractal1D(z * 0.00021 + 51.7, 4, 0.57, 2.05);
+    const oz = z + this.originZ;
+    const macro = this.noise.fractal1D(oz * 0.00021 + 51.7, 4, 0.57, 2.05);
     if (macro < -0.32) return 'hill-road';
     if (macro < 0.02) return 'river-run';
     if (macro < 0.34) return 'town-run';
@@ -132,16 +176,17 @@ export class TerrainManager {
 
   getRoadInfo(z) {
     const preset = this.getRoutePreset(z);
-    const baseCenter = this.noise.ribbon(z, 0.0042, 0.0013, 42);
-    const routeWave = this.noise.ribbon(z + 120, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14);
+    const oz = z + this.originZ;
+    const baseCenter = this.noise.ribbon(oz, 0.0042, 0.0013, 42);
+    const routeWave = this.noise.ribbon(oz + 120, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14);
     const center = baseCenter + routeWave * (preset === 'town-run' ? 0.45 : 0.25);
     const derivative = (
-      this.noise.ribbon(z + 2, 0.0042, 0.0013, 42) -
-      this.noise.ribbon(z - 2, 0.0042, 0.0013, 42)
+      this.noise.ribbon(oz + 2, 0.0042, 0.0013, 42) -
+      this.noise.ribbon(oz - 2, 0.0042, 0.0013, 42)
     ) / 4;
     const curveDerivative = (
-      this.noise.ribbon(z + 122, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14) -
-      this.noise.ribbon(z + 118, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14)
+      this.noise.ribbon(oz + 122, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14) -
+      this.noise.ribbon(oz + 118, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14)
     ) / 4;
     const tangent = new THREE.Vector3(derivative + curveDerivative * 0.35, 0, 1).normalize();
     const townFactor = this.getTownFactor(z);
@@ -170,19 +215,21 @@ export class TerrainManager {
       preset === 'town-run' ? 0.4 :
       preset === 'open-highway' ? 0.22 :
       0.45;
-    const local = THREE.MathUtils.clamp(this.noise.fractal1D(z * 0.00055 - 8.7, 4, 0.58, 2.1) * 0.7 + 0.6, 0, 1);
+    const oz = z + this.originZ;
+    const local = THREE.MathUtils.clamp(this.noise.fractal1D(oz * 0.00055 - 8.7, 4, 0.58, 2.1) * 0.7 + 0.6, 0, 1);
     const active = riverActivity * local > 0.28;
-    const side = this.noise.fractal1D(z * 0.00037 + 22.4, 3, 0.6, 2.2) > 0 ? 1 : -1;
-    const offset = road.width + 12 + riverActivity * 10 + Math.abs(this.noise.ribbon(z - 90, 0.0021, 0.0009, 9));
+    const side = this.noise.fractal1D(oz * 0.00037 + 22.4, 3, 0.6, 2.2) > 0 ? 1 : -1;
+    const offset = road.width + 12 + riverActivity * 10 + Math.abs(this.noise.ribbon(oz - 90, 0.0021, 0.0009, 9));
     const center = road.center + side * offset;
-    const width = 8 + riverActivity * 6 + Math.abs(this.noise.fractal1D(z * 0.0018 + 73, 3, 0.5, 2.1)) * 3;
-    const waterLevel = this.noise.fractal1D(z * 0.0014 + 9.1, 4, 0.55, 2.15) * 2.8 - 2.4;
+    const width = 8 + riverActivity * 6 + Math.abs(this.noise.fractal1D(oz * 0.0018 + 73, 3, 0.5, 2.1)) * 3;
+    const waterLevel = this.noise.fractal1D(oz * 0.0014 + 9.1, 4, 0.55, 2.15) * 2.8 - 2.4;
     return { active, center, width, waterLevel, side };
   }
 
   getTownFactor(z) {
+    const oz = z + this.originZ;
     const preset = this.getRoutePreset(z);
-    const districtWave = this.noise.fractal1D(z * 0.00065 + 200, 4, 0.58, 2.05) * 0.5 + 0.5;
+    const districtWave = this.noise.fractal1D(oz * 0.00065 + 200, 4, 0.58, 2.05) * 0.5 + 0.5;
     if (preset === 'town-run') {
       return smoothstep(0.22, 0.72, districtWave);
     }
@@ -194,15 +241,16 @@ export class TerrainManager {
 
   getBiomeWeights(x, z) {
     const preset = this.getRoutePreset(z);
-    const climate = this.noise.fractal2D(x * 0.0007, z * 0.0007, 5, 0.54, 2.1);
-    const moisture = this.noise.fractal2D(x * 0.00085 + 24, z * 0.00085 - 11, 4, 0.56, 2.2);
-    const rugged = Math.abs(this.noise.fractal2D(x * 0.0015 - 37, z * 0.0015 + 79, 4, 0.48, 2.3));
+    const oz = z + this.originZ;
+    const climate = this.noise.fractal2D(x * 0.0007, oz * 0.0007, 5, 0.54, 2.1);
+    const moisture = this.noise.fractal2D(x * 0.00085 + 24, oz * 0.00085 - 11, 4, 0.56, 2.2);
+    const rugged = Math.abs(this.noise.fractal2D(x * 0.0015 - 37, oz * 0.0015 + 79, 4, 0.48, 2.3));
 
     const grass = Math.max(0.12, 1.1 - Math.abs(climate) - Math.max(0, -moisture * 0.4));
     const desert = Math.max(0.08, climate * 0.9 - moisture * 0.6 + 0.45);
     const snow = Math.max(0.05, -climate * 0.85 + moisture * 0.25 + 0.4);
     const mountains = Math.max(0.1, rugged * 1.4 + Math.max(0, -climate) * 0.18);
-    const highway = Math.max(0.05, this.noise.fractal1D(z * 0.00042 - 12, 4, 0.58, 2.1) * 0.75 + 0.45);
+    const highway = Math.max(0.05, this.noise.fractal1D(oz * 0.00042 - 12, 4, 0.58, 2.1) * 0.75 + 0.45);
 
     const biases = {
       'hill-road': [0.8, 0.2, 0.18, 1.95, 0.35],
@@ -238,13 +286,14 @@ export class TerrainManager {
     const road = this.getRoadInfo(z);
     const river = this.getRiverInfo(z);
     const townFactor = this.getTownFactor(z);
+    const oz = z + this.originZ;
     const roadDistance = Math.abs(x - road.center);
-    const detail = this.noise.fractal2D(x * 0.012, z * 0.012, 3, 0.5, 2.1);
-    const gentle = this.noise.fractal2D(x * 0.0032, z * 0.0032, 4, 0.56, 2.1);
-    const desertDunes = Math.abs(this.noise.fractal2D(x * 0.0065 + 120, z * 0.0065 - 30, 3, 0.65, 2.15));
-    const snowRoll = this.noise.fractal2D(x * 0.0045 - 10, z * 0.0045 + 70, 4, 0.55, 2.1);
-    const mountainRidge = Math.pow(Math.abs(this.noise.fractal2D(x * 0.008, z * 0.008, 5, 0.5, 2.3)), 1.75);
-    const hillRise = Math.abs(this.noise.fractal1D(z * 0.00125 + 18, 4, 0.57, 2.1)) * (preset === 'hill-road' ? 18 : 7);
+    const detail = this.noise.fractal2D(x * 0.012, oz * 0.012, 3, 0.5, 2.1);
+    const gentle = this.noise.fractal2D(x * 0.0032, oz * 0.0032, 4, 0.56, 2.1);
+    const desertDunes = Math.abs(this.noise.fractal2D(x * 0.0065 + 120, oz * 0.0065 - 30, 3, 0.65, 2.15));
+    const snowRoll = this.noise.fractal2D(x * 0.0045 - 10, oz * 0.0045 + 70, 4, 0.55, 2.1);
+    const mountainRidge = Math.pow(Math.abs(this.noise.fractal2D(x * 0.008, oz * 0.008, 5, 0.5, 2.3)), 1.75);
+    const hillRise = Math.abs(this.noise.fractal1D(oz * 0.00125 + 18, 4, 0.57, 2.1)) * (preset === 'hill-road' ? 18 : 7);
 
     const heights = [
       gentle * 7 + detail * 2.5,
@@ -272,8 +321,8 @@ export class TerrainManager {
     }
 
     const hillRoadElevation = preset === 'hill-road'
-      ? this.noise.fractal1D(z * 0.0015 + 2.2, 4, 0.58, 2.2) * 10 + 6
-      : this.noise.fractal1D(z * 0.0034 + 2.2, 4, 0.58, 2.2) * 2.2;
+      ? this.noise.fractal1D(oz * 0.0015 + 2.2, 4, 0.58, 2.2) * 10 + 6
+      : this.noise.fractal1D(oz * 0.0034 + 2.2, 4, 0.58, 2.2) * 2.2;
     const roadBase = hillRoadElevation;
     const roadInfluence = 1 - smoothstep(road.width * 0.8, road.width * 2.9, roadDistance);
     const roadCrown = THREE.MathUtils.clamp(1 - roadDistance / Math.max(road.width, 1), -1, 1) * 0.22;
@@ -451,9 +500,9 @@ export class TerrainManager {
           job.color.b += biomeColor.b * weights[index];
         }
 
-        const roadBlend = 1 - smoothstep(sample.road.width * 0.5, sample.road.width * 2.4, sample.roadDistance);
+        const roadBlend = 1 - smoothstep(sample.road.width * 0.92, sample.road.width * 1.02, sample.roadDistance);
         if (roadBlend > 0) {
-          job.color.lerp(ROAD_TINT, roadBlend * 0.88);
+          job.color.lerp(ROAD_TINT, roadBlend); // Full lerp to 1.0 to ensure no grass bleeds through
         }
 
         if (sample.river.active) {
@@ -518,6 +567,16 @@ export class TerrainManager {
       if (job.chunk.water) {
         job.chunk.group.add(job.chunk.water);
       }
+      
+      if (job.chunk.markings) {
+        job.chunk.group.remove(job.chunk.markings);
+        job.chunk.markings.geometry.dispose();
+      }
+      job.chunk.markings = this.createRoadMarkings(job.chunkX, job.chunkZ);
+      if (job.chunk.markings) {
+        job.chunk.group.add(job.chunk.markings);
+      }
+
       job.phase = 'props';
       return false;
     }
@@ -560,7 +619,7 @@ export class TerrainManager {
     const group = new THREE.Group();
     group.frustumCulled = true;
     this.group.add(group);
-    return { group, mesh: null, water: null, props: [], needsSurfaceUpdate: false };
+    return { group, mesh: null, water: null, markings: null, props: [], needsSurfaceUpdate: false };
   }
 
   recycleChunk(chunk) {
@@ -573,8 +632,13 @@ export class TerrainManager {
       chunk.group.remove(chunk.water);
       chunk.water.geometry.dispose();
     }
+    if (chunk.markings) {
+      chunk.group.remove(chunk.markings);
+      chunk.markings.geometry.dispose();
+    }
     chunk.mesh = null;
     chunk.water = null;
+    chunk.markings = null;
     chunk.needsSurfaceUpdate = false;
     for (const prop of chunk.props) {
       chunk.group.remove(prop);
@@ -611,9 +675,9 @@ export class TerrainManager {
         color.b += biomeColor.b * weights[index];
       }
 
-      const roadBlend = 1 - smoothstep(sample.road.width * 0.5, sample.road.width * 2.4, sample.roadDistance);
+      const roadBlend = 1 - smoothstep(sample.road.width * 0.92, sample.road.width * 1.02, sample.roadDistance);
       if (roadBlend > 0) {
-        color.lerp(ROAD_TINT, roadBlend * 0.88);
+        color.lerp(ROAD_TINT, roadBlend);
       }
 
       if (sample.river.active) {
@@ -669,6 +733,15 @@ export class TerrainManager {
       chunk.group.add(chunk.water);
     }
 
+    if (chunk.markings) {
+      chunk.group.remove(chunk.markings);
+      chunk.markings.geometry.dispose();
+    }
+    chunk.markings = this.createRoadMarkings(chunkX, chunkZ);
+    if (chunk.markings) {
+      chunk.group.add(chunk.markings);
+    }
+
     for (const prop of chunk.props) {
       chunk.group.remove(prop);
     }
@@ -717,32 +790,81 @@ export class TerrainManager {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geometry.setIndex(indices);
-    geometry.computeVertexNormals();
+    
+    // Explicitly set normals pointing exactly up to fix lighting seams on chunk boundaries ("river divides")
+    const normals = new Float32Array(positions.length);
+    for (let j = 0; j < normals.length; j += 3) {
+      normals[j] = 0; normals[j + 1] = 1; normals[j + 2] = 0;
+    }
+    geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
 
     const river = new THREE.Mesh(geometry, this.waterMaterial);
     river.receiveShadow = true;
 
-    const line = new THREE.Mesh(
-      new THREE.TubeGeometry(
-        new THREE.CatmullRomCurve3(
-          Array.from({ length: activeRows }, (_, index) => {
-            const offset = index * 6;
-            return new THREE.Vector3(
-              (positions[offset] + positions[offset + 3]) * 0.5,
-              positions[offset + 1] + 0.02,
-              positions[offset + 2]
-            );
-          })
-        ),
-        Math.max(activeRows * 2, 12),
-        0.08,
-        6,
-        false
-      ),
-      this.waterLineMaterial
-    );
-    river.add(line);
+    // Removed the blue centerline water mesh to prevent "divided" look
     return river;
+  }
+
+  createRoadMarkings(chunkX, chunkZ) {
+    const startZ = chunkZ * this.chunkSize - this.chunkSize * 0.5;
+    const endZ = startZ + this.chunkSize;
+    const positions = [];
+
+    const addQuad = (x, y, z, tangent, normal, width, length) => {
+      const right = new THREE.Vector3().crossVectors(tangent, normal).normalize();
+      const wVec = right.multiplyScalar(width);
+      const lVec = tangent.clone().multiplyScalar(length);
+
+      const p1 = new THREE.Vector3(x, y, z).add(wVec).sub(lVec);
+      const p2 = new THREE.Vector3(x, y, z).sub(wVec).sub(lVec);
+      const p3 = new THREE.Vector3(x, y, z).add(wVec).add(lVec);
+      const p4 = new THREE.Vector3(x, y, z).sub(wVec).add(lVec);
+
+      // Corrected CCW winding order to face upwards
+      positions.push(
+        p1.x, p1.y, p1.z, p3.x, p3.y, p3.z, p2.x, p2.y, p2.z,
+        p2.x, p2.y, p2.z, p3.x, p3.y, p3.z, p4.x, p4.y, p4.z
+      );
+    };
+
+    for (let z = startZ - 4; z <= endZ + 4; z += 2) {
+      const road = this.getRoadInfo(z);
+      if (road.townFactor > 0.72) continue; // no markings inside heavy town intersections
+
+      const x = road.center;
+      const sample = this.getSurfaceSample(x, z);
+      const y = sample.height + 0.04;
+
+      // Center Dash (render strips based on z position modulus)
+      // Math.abs(z % 10) < 5 creates 5 unit dashes and 5 unit gaps
+      if (Math.abs(z % 10) < 5) {
+        addQuad(x, y, z, road.tangent, sample.normal, 0.12, 1.05);
+      }
+
+      // Edge solids
+      const edgeDist = road.width * 0.95;
+      const rSnap = this.getSurfaceSample(x + edgeDist, z);
+      const lSnap = this.getSurfaceSample(x - edgeDist, z);
+      
+      addQuad(x + edgeDist, rSnap.height + 0.04, z, road.tangent, rSnap.normal, 0.08, 1.05);
+      addQuad(x - edgeDist, lSnap.height + 0.04, z, road.tangent, lSnap.normal, 0.08, 1.05);
+    }
+
+    if (positions.length === 0) return null;
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    
+    // Explicit up normal
+    const normals = new Float32Array(positions.length);
+    for (let j = 0; j < normals.length; j += 3) {
+      normals[j] = 0; normals[j + 1] = 1; normals[j + 2] = 0;
+    }
+    geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+
+    const mesh = new THREE.Mesh(geom, this.roadLineMaterial);
+    mesh.receiveShadow = true;
+    return mesh;
   }
 
   applySurfaceToMesh(mesh, surfaceState) {
@@ -776,7 +898,8 @@ export class TerrainManager {
     const props = [];
     const chunkCenterZ = chunkZ * this.chunkSize;
     const townBoost = this.getTownFactor(chunkCenterZ);
-    const propCount = Math.floor((12 + seededRandom(seedBase) * 10) * this.config.propDensity * (1 + townBoost * 1.4));
+    // Massive increase parameter for dense lush forests
+    const propCount = Math.floor((120 + seededRandom(seedBase) * 80) * this.config.propDensity * (1 + townBoost * 1.4));
 
     for (let i = 0; i < propCount; i += 1) {
       const seed = seedBase * 97 + i * 13.7;
@@ -799,15 +922,15 @@ export class TerrainManager {
       if (sample.townFactor > 0.55 && sample.roadDistance < sample.road.width * 5.5) {
         prop = roll > 0.15 ? this.createBuildingProp(seed) : this.createPoleProp(seed, 0x6d7278);
       } else if (sample.biome === 'grasslands') {
-        prop = roll > 0.72 ? this.createRockProp(seed) : this.createTreeProp(seed, 0x4d7f34, 0x82694e);
+        prop = roll > 0.15 ? this.createTreeProp(seed, 0x4d7f34, 0x82694e) : this.createRockProp(seed);
       } else if (sample.biome === 'desert') {
         prop = roll > 0.6 ? this.createPoleProp(seed, 0x98855e) : this.createRockProp(seed, 0xb9945f);
       } else if (sample.biome === 'snow') {
-        prop = roll > 0.55 ? this.createTreeProp(seed, 0x6f89a5, 0x7f7565, true) : this.createRockProp(seed, 0xb9c4cf);
+        prop = roll > 0.15 ? this.createTreeProp(seed, 0x6f89a5, 0x7f7565, true) : this.createRockProp(seed, 0xb9c4cf);
       } else if (sample.biome === 'mountains') {
-        prop = roll > 0.64 ? this.createTreeProp(seed, 0x486946, 0x66594a) : this.createRockProp(seed, 0x6f6b66);
+        prop = roll > 0.25 ? this.createTreeProp(seed, 0x486946, 0x66594a) : this.createRockProp(seed, 0x6f6b66);
       } else {
-        prop = roll > 0.82 ? this.createBuildingProp(seed) : this.createPoleProp(seed);
+        prop = roll > 0.70 ? this.createBuildingProp(seed) : this.createPoleProp(seed);
       }
 
       prop.position.set(worldX, sample.height + (prop.userData.groundOffset || 0), worldZ);

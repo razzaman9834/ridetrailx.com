@@ -313,6 +313,10 @@ export class UIManager {
       { value: 'medium', label: 'Medium Traffic' },
       { value: 'high', label: 'Heavy Traffic' }
     ]);
+    this.gameModeSelect = createSelect([
+      { value: 'challenge', label: 'Challenge Mode' },
+      { value: 'free-run', label: 'Free Run Mode' }
+    ]);
 
     const fields = document.createElement('div');
     fields.className = 'menu-grid';
@@ -321,7 +325,8 @@ export class UIManager {
       createField('Weather', this.weatherSelect),
       createField('Graphics', this.qualitySelect),
       createField('Autopilot', this.autopilotSelect),
-      createField('Traffic', this.trafficSelect)
+      createField('Traffic', this.trafficSelect),
+      createField('Game Mode', this.gameModeSelect)
     );
     card.appendChild(fields);
 
@@ -354,6 +359,7 @@ export class UIManager {
       weatherMode: this.weatherSelect.value,
       quality: this.qualitySelect.value,
       trafficDensity: this.trafficSelect.value,
+      gameMode: this.gameModeSelect.value,
       autopilot: this.autopilotSelect.value === 'on'
     };
   }
@@ -364,6 +370,7 @@ export class UIManager {
     this.qualitySelect.value = settings.quality;
     this.autopilotSelect.value = settings.autopilot ? 'on' : 'off';
     this.trafficSelect.value = settings.trafficDensity;
+    this.gameModeSelect.value = settings.gameMode || 'challenge';
     this.continueButton.style.display = hasActiveRun ? 'inline-flex' : 'none';
     this.recordBox.innerHTML = `
       <div><span>Best Time</span><strong>${formatTime(records.bestTime)}</strong></div>
@@ -394,6 +401,7 @@ export class UIManager {
     rpmNormalized,
     muted,
     autopilot,
+    gameMode,
     showHud,
     currentTime,
     currentDistance,
@@ -423,6 +431,10 @@ export class UIManager {
     this.headlightButton.title = headlightLabel;
     this.headlightButton.dataset.tooltip = headlightLabel;
     this.headlightButton.classList.toggle('is-active', headlightMode !== 'off');
+    
+    this.autopilotButton.style.display = gameMode === 'challenge' ? 'none' : 'flex';
+    this.autopilotTouchButton.style.display = gameMode === 'challenge' ? 'none' : 'flex';
+
     this.autopilotButton.setAttribute('aria-label', autopilot ? 'Autopilot On' : 'Autopilot Off');
     this.autopilotButton.title = autopilot ? 'Autopilot On' : 'Autopilot Off';
     this.autopilotButton.dataset.tooltip = autopilot ? 'Autopilot On' : 'Autopilot Off';
