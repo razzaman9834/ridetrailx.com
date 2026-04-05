@@ -314,8 +314,8 @@ export class UIManager {
       { value: 'high', label: 'Heavy Traffic' }
     ]);
     this.gameModeSelect = createSelect([
-      { value: 'challenge', label: 'Challenge Mode' },
-      { value: 'free-run', label: 'Free Run Mode' }
+      { value: 'free-run', label: 'Free Run Mode' },
+      { value: 'challenge', label: 'Challenge Mode' }
     ]);
 
     const fields = document.createElement('div');
@@ -431,7 +431,7 @@ export class UIManager {
     this.headlightButton.title = headlightLabel;
     this.headlightButton.dataset.tooltip = headlightLabel;
     this.headlightButton.classList.toggle('is-active', headlightMode !== 'off');
-    
+
     this.autopilotButton.style.display = gameMode === 'challenge' ? 'none' : 'flex';
     this.autopilotTouchButton.style.display = gameMode === 'challenge' ? 'none' : 'flex';
 
