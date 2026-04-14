@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { NoiseGenerator } from './noise.js';
 
 const BIOME_NAMES = ['grasslands', 'desert', 'snow', 'mountains', 'highway'];
-const ROUTE_PROFILES = ['random', 'hill-road', 'river-run', 'town-run', 'open-highway'];
+const ROUTE_PROFILES = ['random', 'hill-road', 'river-run', 'town-run', 'open-highway', 'mountain-pass', 'coastal-road'];
 const BIOME_COLORS = {
   grasslands: new THREE.Color(0x73b561),
   desert: new THREE.Color(0xd8bf74),
@@ -68,6 +68,62 @@ export class TerrainManager {
     this.surfaceState = { wetness: 0, snow: 0 };
     this.propGeo = this.createPropGeometryCache();
     this.propMaterials = new Map();
+    this.roadPreviews = new Map();
+    this.roadPreviewGroup = new THREE.Group();
+    this.roadPreviewGroup.name = 'roadPreviews';
+    this.group.add(this.roadPreviewGroup);
+
+    this.previewRoadMaterial = new THREE.MeshStandardMaterial({
+      color: 0x2f3137,
+      roughness: 0.92,
+      metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1
+    });
+
+    this.oceanTime = 0;
+    this.oceanMaterial = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uDeep: { value: new THREE.Color(0x0b3a57) },
+        uShallow: { value: new THREE.Color(0x1b6f95) }
+      },
+      vertexShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying float vWave;
+        void main() {
+          vUv = uv;
+          vec3 pos = position;
+          float t = uTime;
+          float waveA = sin(pos.x * 0.06 + t * 1.4) * 0.22;
+          float waveB = sin(pos.z * 0.05 + t * 1.1) * 0.18;
+          float waveC = sin((pos.x + pos.z) * 0.035 + t * 0.9) * 0.14;
+          float shoreFade = smoothstep(0.02, 0.28, vUv.x);
+          vWave = (waveA + waveB + waveC) * shoreFade;
+          pos.y += vWave;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uDeep;
+        uniform vec3 uShallow;
+        varying vec2 vUv;
+        varying float vWave;
+        void main() {
+          float depth = smoothstep(0.0, 1.0, vUv.x);
+          vec3 col = mix(uShallow, uDeep, depth);
+          float foam = smoothstep(0.14, 0.02, vUv.x) * (0.55 + vWave * 2.2);
+          col = mix(col, vec3(0.78, 0.9, 1.0), foam * 0.65);
+          float alpha = 0.82;
+          gl_FragColor = vec4(col, alpha);
+        }
+      `
+    });
     this.waterMaterial = new THREE.MeshPhysicalMaterial({
       color: 0x2e6f9a,
       emissive: 0x092e42,
@@ -92,8 +148,8 @@ export class TerrainManager {
       roughness: 0.9,
       metalness: 0.0,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
       side: THREE.DoubleSide
     });
     this.setQuality(quality);
@@ -111,9 +167,10 @@ export class TerrainManager {
   setQuality(quality) {
     this.quality = quality;
     this.enablePropShadows = quality === 'high';
+    // Forward-biased streaming reduces road pop-in while keeping total chunks lower.
     this.config = quality === 'high'
-      ? { resolution: 34, radius: 6, propDensity: 0.92 }
-      : { resolution: 18, radius: 3, propDensity: 0.42 };
+      ? { resolution: 34, radiusX: 4, radiusBack: 3, radiusFront: 7, propDensity: 0.92 }
+      : { resolution: 18, radiusX: 2, radiusBack: 2, radiusFront: 4, propDensity: 0.42 };
     this.chunkBuildVertexBudget = quality === 'high' ? 140 : 220;
     this.chunkBuildFrameBudgetMs = quality === 'high' ? 5.0 : 7.0;
     this.clearChunks();
@@ -127,6 +184,11 @@ export class TerrainManager {
     this.chunkQueue = [];
     this.pendingChunkKeys.clear();
     this.currentChunkBuild = null;
+    for (const [, preview] of this.roadPreviews) {
+      this.roadPreviewGroup.remove(preview);
+      preview.geometry.dispose();
+    }
+    this.roadPreviews.clear();
   }
 
   shiftOrigin(zOffset) {
@@ -141,6 +203,7 @@ export class TerrainManager {
       
       if (chunk.mesh) chunk.mesh.position.z -= actualShift;
       if (chunk.water) chunk.water.position.z -= actualShift;
+      if (chunk.ocean) chunk.ocean.position.z -= actualShift;
       if (chunk.markings) chunk.markings.position.z -= actualShift;
       
       for (const prop of chunk.props) {
@@ -150,6 +213,10 @@ export class TerrainManager {
       nextChunks.set(nextKey, chunk);
     }
     this.activeChunks = nextChunks;
+
+    for (const [, preview] of this.roadPreviews) {
+      preview.position.z -= actualShift;
+    }
 
     // Shift builder if active
     if (this.currentChunkBuild) {
@@ -169,25 +236,46 @@ export class TerrainManager {
 
     const oz = z + this.originZ;
     const macro = this.noise.fractal1D(oz * 0.00021 + 51.7, 4, 0.57, 2.05);
-    if (macro < -0.32) return 'hill-road';
-    if (macro < 0.02) return 'river-run';
-    if (macro < 0.34) return 'town-run';
-    return 'open-highway';
+    if (macro < -0.55) return 'mountain-pass';
+    if (macro < -0.22) return 'hill-road';
+    if (macro < 0.05) return 'river-run';
+    if (macro < 0.36) return 'town-run';
+    if (macro < 0.62) return 'open-highway';
+    return 'coastal-road';
+  }
+
+  getPassInfo(z) {
+    const oz = z + this.originZ;
+    const mountainSide = this.noise.fractal1D(oz * 0.00042 + 92.1, 3, 0.6, 2.1) > 0 ? 1 : -1;
+    const altitude = this.noise.fractal1D(oz * 0.0011 + 7.3, 4, 0.58, 2.1) * 18 + 26;
+    return { mountainSide, altitude };
+  }
+
+  getCoastalInfo(z) {
+    const oz = z + this.originZ;
+    const oceanSide = this.noise.fractal1D(oz * 0.00044 - 12.8, 3, 0.6, 2.2) > 0 ? 1 : -1;
+    const seaLevel = this.noise.fractal1D(oz * 0.0012 + 1.7, 4, 0.56, 2.1) * 1.2 - 3.2;
+    return { oceanSide, seaLevel };
   }
 
   getRoadInfo(z) {
     const preset = this.getRoutePreset(z);
     const oz = z + this.originZ;
     const baseCenter = this.noise.ribbon(oz, 0.0042, 0.0013, 42);
-    const routeWave = this.noise.ribbon(oz + 120, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14);
-    const center = baseCenter + routeWave * (preset === 'town-run' ? 0.45 : 0.25);
+    const curveStrength =
+      preset === 'mountain-pass' ? 36 :
+      preset === 'hill-road' ? 28 :
+      preset === 'coastal-road' ? 18 :
+      14;
+    const routeWave = this.noise.ribbon(oz + 120, 0.0023, 0.0007, curveStrength);
+    const center = baseCenter + routeWave * (preset === 'town-run' ? 0.45 : preset === 'mountain-pass' ? 0.3 : 0.25);
     const derivative = (
       this.noise.ribbon(oz + 2, 0.0042, 0.0013, 42) -
       this.noise.ribbon(oz - 2, 0.0042, 0.0013, 42)
     ) / 4;
     const curveDerivative = (
-      this.noise.ribbon(oz + 122, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14) -
-      this.noise.ribbon(oz + 118, 0.0023, 0.0007, preset === 'hill-road' ? 28 : 14)
+      this.noise.ribbon(oz + 122, 0.0023, 0.0007, curveStrength) -
+      this.noise.ribbon(oz + 118, 0.0023, 0.0007, curveStrength)
     ) / 4;
     const tangent = new THREE.Vector3(derivative + curveDerivative * 0.35, 0, 1).normalize();
     const townFactor = this.getTownFactor(z);
@@ -195,7 +283,9 @@ export class TerrainManager {
       'hill-road': 7.8,
       'river-run': 9.2,
       'town-run': 10.6 + townFactor * 2.4,
-      'open-highway': 12.6
+      'open-highway': 12.6,
+      'mountain-pass': 7.2,
+      'coastal-road': 9.6
     };
     const width = widthMap[preset] || 9.5;
     return {
@@ -210,6 +300,9 @@ export class TerrainManager {
   getRiverInfo(z) {
     const preset = this.getRoutePreset(z);
     const road = this.getRoadInfo(z);
+    if (preset === 'coastal-road') {
+      return { active: false, center: road.center, width: 0, waterLevel: 0, side: 1 };
+    }
     const riverActivity =
       preset === 'river-run' ? 1 :
       preset === 'hill-road' ? 0.58 :
@@ -294,7 +387,11 @@ export class TerrainManager {
     const desertDunes = Math.abs(this.noise.fractal2D(x * 0.0065 + 120, oz * 0.0065 - 30, 3, 0.65, 2.15));
     const snowRoll = this.noise.fractal2D(x * 0.0045 - 10, oz * 0.0045 + 70, 4, 0.55, 2.1);
     const mountainRidge = Math.pow(Math.abs(this.noise.fractal2D(x * 0.008, oz * 0.008, 5, 0.5, 2.3)), 1.75);
-    const hillRise = Math.abs(this.noise.fractal1D(oz * 0.00125 + 18, 4, 0.57, 2.1)) * (preset === 'hill-road' ? 18 : 7);
+    const hillRise = Math.abs(this.noise.fractal1D(oz * 0.00125 + 18, 4, 0.57, 2.1)) * (
+      preset === 'mountain-pass' ? 24 :
+      preset === 'hill-road' ? 18 :
+      7
+    );
 
     const heights = [
       gentle * 7 + detail * 2.5,
@@ -309,6 +406,43 @@ export class TerrainManager {
       baseHeight += heights[i] * weights[i];
     }
 
+    if (preset === 'mountain-pass') {
+      const pass = this.getPassInfo(z);
+      const signed = (x - road.center) * pass.mountainSide;
+      const shoulder = road.width * 1.05;
+      const dist = Math.max(0, Math.abs(signed) - shoulder);
+      const t = THREE.MathUtils.clamp(dist / 58, 0, 1);
+      const cliff = Math.pow(t, 1.25);
+      const wall = 78 * cliff;
+      const valley = 62 * cliff;
+      baseHeight += signed > 0 ? wall : -valley;
+      baseHeight += (signed > 0 ? 1 : -1) * mountainRidge * 12;
+      baseHeight = THREE.MathUtils.lerp(
+        baseHeight,
+        pass.altitude,
+        (1 - smoothstep(shoulder * 0.9, shoulder * 2.2, roadDistance)) * 0.9
+      );
+    }
+
+    if (preset === 'coastal-road') {
+      const coast = this.getCoastalInfo(z);
+      const signed = (x - road.center) * coast.oceanSide; // + towards ocean
+      const shoreStart = road.width * 1.05;
+      const shoreDist = Math.max(0, signed - shoreStart);
+      const oceanBlend = smoothstep(2.5, 42, shoreDist);
+      const seabed = coast.seaLevel - 1.6 - shoreDist * 0.03;
+      baseHeight = THREE.MathUtils.lerp(baseHeight, seabed, oceanBlend);
+
+      const landSigned = -(x - road.center) * coast.oceanSide;
+      const landDist = Math.max(0, landSigned - shoreStart);
+      const landBlend = smoothstep(0, 26, landDist);
+      baseHeight = THREE.MathUtils.lerp(
+        baseHeight,
+        baseHeight * (1 - landBlend) + (coast.seaLevel + 2.8 + gentle * 1.2) * landBlend,
+        0.45
+      );
+    }
+
     if (townFactor > 0.35) {
       const townDistance = smoothstep(road.width * 1.4, road.width * 5.8, roadDistance);
       baseHeight = THREE.MathUtils.lerp(baseHeight, gentle * 3 + 1.2, townFactor * 0.36 * townDistance);
@@ -321,8 +455,8 @@ export class TerrainManager {
       baseHeight = THREE.MathUtils.lerp(baseHeight, riverBed, riverInfluence);
     }
 
-    const hillRoadElevation = preset === 'hill-road'
-      ? this.noise.fractal1D(oz * 0.0015 + 2.2, 4, 0.58, 2.2) * 10 + 6
+    const hillRoadElevation = preset === 'hill-road' || preset === 'mountain-pass'
+      ? this.noise.fractal1D(oz * 0.0015 + 2.2, 4, 0.58, 2.2) * 10 + (preset === 'mountain-pass' ? 20 : 6)
       : this.noise.fractal1D(oz * 0.0034 + 2.2, 4, 0.58, 2.2) * 2.2;
     const roadBase = hillRoadElevation;
     const roadInfluence = 1 - smoothstep(road.width * 0.8, road.width * 2.9, roadDistance);
@@ -373,17 +507,24 @@ export class TerrainManager {
     const centerChunkZ = Math.floor(playerPosition.z / this.chunkSize);
     const needed = new Set();
 
-    for (let z = centerChunkZ - this.config.radius; z <= centerChunkZ + this.config.radius; z += 1) {
-      for (let x = centerChunkX - this.config.radius; x <= centerChunkX + this.config.radius; x += 1) {
+    const radiusX = this.config.radiusX ?? this.config.radius ?? 3;
+    const radiusBack = this.config.radiusBack ?? this.config.radius ?? 3;
+    const radiusFront = this.config.radiusFront ?? this.config.radius ?? 3;
+
+    for (let z = centerChunkZ - radiusBack; z <= centerChunkZ + radiusFront; z += 1) {
+      for (let x = centerChunkX - radiusX; x <= centerChunkX + radiusX; x += 1) {
         const key = `${x},${z}`;
         needed.add(key);
         if (!this.activeChunks.has(key) && !this.pendingChunkKeys.has(key)) {
           this.pendingChunkKeys.add(key);
+          const dz = z - centerChunkZ;
+          const dx = Math.abs(x - centerChunkX);
+          const priority = (dz >= 0 ? dz * 1.0 : 40 + (-dz) * 4.0) + dx * 0.7;
           this.chunkQueue.push({
             key,
             x,
             z,
-            distance: Math.abs(x - centerChunkX) + Math.abs(z - centerChunkZ)
+            priority
           });
         }
       }
@@ -391,12 +532,13 @@ export class TerrainManager {
 
     this.chunkQueue = this.chunkQueue
       .filter((entry) => needed.has(entry.key))
-      .sort((a, b) => a.distance - b.distance);
+      .sort((a, b) => a.priority - b.priority);
     this.pendingChunkKeys = new Set(this.chunkQueue.map((entry) => entry.key));
     this.currentNeededKeys = needed;
 
     for (const [key, chunk] of this.activeChunks) {
       if (!needed.has(key)) {
+        this.removeRoadPreview(key);
         this.recycleChunk(chunk);
         this.activeChunks.delete(key);
       }
@@ -430,6 +572,7 @@ export class TerrainManager {
 
     while (performance.now() - startedAt < this.chunkBuildFrameBudgetMs) {
       if (this.currentChunkBuild && !this.currentNeededKeys.has(this.currentChunkBuild.key)) {
+        this.removeRoadPreview(this.currentChunkBuild.key);
         this.recycleChunk(this.currentChunkBuild.chunk);
         this.activeChunks.delete(this.currentChunkBuild.key);
         this.currentChunkBuild = null;
@@ -448,6 +591,7 @@ export class TerrainManager {
         const chunk = this.obtainChunk();
         chunk.group.visible = false;
         this.activeChunks.set(next.key, chunk);
+        this.ensureRoadPreview(next.key, next.x, next.z);
         this.currentChunkBuild = this.createChunkBuildJob(chunk, next.x, next.z, next.key);
       }
 
@@ -568,6 +712,15 @@ export class TerrainManager {
       if (job.chunk.water) {
         job.chunk.group.add(job.chunk.water);
       }
+
+      if (job.chunk.ocean) {
+        job.chunk.group.remove(job.chunk.ocean);
+        job.chunk.ocean.geometry.dispose();
+      }
+      job.chunk.ocean = this.createOceanMesh(job.chunkX, job.chunkZ);
+      if (job.chunk.ocean) {
+        job.chunk.group.add(job.chunk.ocean);
+      }
       
       if (job.chunk.markings) {
         job.chunk.group.remove(job.chunk.markings);
@@ -588,7 +741,144 @@ export class TerrainManager {
     job.chunk.props = this.createChunkProps(job.chunkX, job.chunkZ, job.keySeed);
     job.chunk.props.forEach((prop) => job.chunk.group.add(prop));
     job.chunk.group.visible = true;
+    this.removeRoadPreview(job.key);
     return true;
+  }
+
+  updateTime(dt) {
+    this.oceanTime += dt;
+    this.oceanMaterial.uniforms.uTime.value = this.oceanTime;
+  }
+
+  ensureRoadPreview(key, chunkX, chunkZ) {
+    if (this.roadPreviews.has(key)) {
+      return;
+    }
+    const preview = this.createRoadPreviewMesh(chunkX, chunkZ);
+    if (!preview) {
+      return;
+    }
+    this.roadPreviews.set(key, preview);
+    this.roadPreviewGroup.add(preview);
+  }
+
+  removeRoadPreview(key) {
+    const preview = this.roadPreviews.get(key);
+    if (!preview) {
+      return;
+    }
+    this.roadPreviewGroup.remove(preview);
+    preview.geometry.dispose();
+    this.roadPreviews.delete(key);
+  }
+
+  createRoadPreviewMesh(chunkX, chunkZ) {
+    const startZ = chunkZ * this.chunkSize - this.chunkSize * 0.5;
+    const endZ = startZ + this.chunkSize;
+    const segments = this.quality === 'high' ? 22 : 12;
+    const positions = [];
+    const indices = [];
+    let activeRows = 0;
+
+    for (let i = 0; i <= segments; i += 1) {
+      const z = THREE.MathUtils.lerp(startZ, endZ, i / segments);
+      const road = this.getRoadInfo(z);
+      const half = road.width * 1.02;
+      const y = this.getHeight(road.center, z) + 0.07;
+      const left = road.center - half;
+      const right = road.center + half;
+      positions.push(left, y, z, right, y, z);
+      if (activeRows > 0) {
+        const row = activeRows - 1;
+        const a = row * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, c, b, b, c, d);
+      }
+      activeRows += 1;
+    }
+
+    if (activeRows < 2) {
+      return null;
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    const normals = new Float32Array(positions.length);
+    for (let j = 0; j < normals.length; j += 3) {
+      normals[j] = 0; normals[j + 1] = 1; normals[j + 2] = 0;
+    }
+    geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+
+    const mesh = new THREE.Mesh(geometry, this.previewRoadMaterial);
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = true;
+    return mesh;
+  }
+
+  createOceanMesh(chunkX, chunkZ) {
+    const startZ = chunkZ * this.chunkSize - this.chunkSize * 0.5;
+    const endZ = startZ + this.chunkSize;
+    const midZ = startZ + this.chunkSize * 0.5;
+    const preset = this.getRoutePreset(midZ);
+    if (preset !== 'coastal-road') {
+      return null;
+    }
+
+    const segments = this.quality === 'high' ? 22 : 12;
+    const positions = [];
+    const uvs = [];
+    const indices = [];
+    let activeRows = 0;
+
+    for (let i = 0; i <= segments; i += 1) {
+      const z = THREE.MathUtils.lerp(startZ, endZ, i / segments);
+      const coast = this.getCoastalInfo(z);
+      const road = this.getRoadInfo(z);
+      const shoreX = road.center + coast.oceanSide * (road.width * 1.02 + 6.5);
+      const farX = coast.oceanSide > 0
+        ? chunkX * this.chunkSize + this.chunkSize * 0.5 + 90
+        : chunkX * this.chunkSize - this.chunkSize * 0.5 - 90;
+
+      if ((farX - shoreX) * coast.oceanSide <= 12) {
+        continue;
+      }
+
+      const y = coast.seaLevel + 0.14;
+      positions.push(shoreX, y, z, farX, y, z);
+      uvs.push(0, i / segments, 1, i / segments);
+
+      if (activeRows > 0) {
+        const row = activeRows - 1;
+        const a = row * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, c, b, b, c, d);
+      }
+      activeRows += 1;
+    }
+
+    if (activeRows < 2) {
+      return null;
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    const normals = new Float32Array(positions.length);
+    for (let j = 0; j < normals.length; j += 3) {
+      normals[j] = 0; normals[j + 1] = 1; normals[j + 2] = 0;
+    }
+    geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+
+    const ocean = new THREE.Mesh(geometry, this.oceanMaterial);
+    ocean.frustumCulled = true;
+    ocean.receiveShadow = false;
+    return ocean;
   }
 
   processSurfaceUpdates(limit) {
@@ -620,7 +910,7 @@ export class TerrainManager {
     const group = new THREE.Group();
     group.frustumCulled = true;
     this.group.add(group);
-    return { group, mesh: null, water: null, markings: null, props: [], needsSurfaceUpdate: false };
+    return { group, mesh: null, water: null, ocean: null, markings: null, props: [], needsSurfaceUpdate: false };
   }
 
   recycleChunk(chunk) {
@@ -633,12 +923,17 @@ export class TerrainManager {
       chunk.group.remove(chunk.water);
       chunk.water.geometry.dispose();
     }
+    if (chunk.ocean) {
+      chunk.group.remove(chunk.ocean);
+      chunk.ocean.geometry.dispose();
+    }
     if (chunk.markings) {
       chunk.group.remove(chunk.markings);
       chunk.markings.geometry.dispose();
     }
     chunk.mesh = null;
     chunk.water = null;
+    chunk.ocean = null;
     chunk.markings = null;
     chunk.needsSurfaceUpdate = false;
     for (const prop of chunk.props) {
@@ -734,6 +1029,15 @@ export class TerrainManager {
       chunk.group.add(chunk.water);
     }
 
+    if (chunk.ocean) {
+      chunk.group.remove(chunk.ocean);
+      chunk.ocean.geometry.dispose();
+    }
+    chunk.ocean = this.createOceanMesh(chunkX, chunkZ);
+    if (chunk.ocean) {
+      chunk.group.add(chunk.ocean);
+    }
+
     if (chunk.markings) {
       chunk.group.remove(chunk.markings);
       chunk.markings.geometry.dispose();
@@ -810,7 +1114,7 @@ export class TerrainManager {
     const startZ = chunkZ * this.chunkSize - this.chunkSize * 0.5;
     const endZ = startZ + this.chunkSize;
     const positions = [];
-
+    const normals = [];
     const addQuad = (x, y, z, tangent, normal, width, length) => {
       const right = new THREE.Vector3().crossVectors(tangent, normal).normalize();
       const wVec = right.multiplyScalar(width);
@@ -826,6 +1130,9 @@ export class TerrainManager {
         p1.x, p1.y, p1.z, p3.x, p3.y, p3.z, p2.x, p2.y, p2.z,
         p2.x, p2.y, p2.z, p3.x, p3.y, p3.z, p4.x, p4.y, p4.z
       );
+      for (let i = 0; i < 6; i++) {
+        normals.push(normal.x, normal.y, normal.z);
+      }
     };
 
     for (let z = startZ - 4; z <= endZ + 4; z += 2) {
@@ -834,7 +1141,7 @@ export class TerrainManager {
 
       const x = road.center;
       const sample = this.getSurfaceSample(x, z);
-      const y = sample.height + 0.04;
+      const y = sample.height + 0.07;
 
       // Center Dash (render strips based on z position modulus)
       // Math.abs(z % 10) < 5 creates 5 unit dashes and 5 unit gaps
@@ -847,21 +1154,15 @@ export class TerrainManager {
       const rSnap = this.getSurfaceSample(x + edgeDist, z);
       const lSnap = this.getSurfaceSample(x - edgeDist, z);
       
-      addQuad(x + edgeDist, rSnap.height + 0.04, z, road.tangent, rSnap.normal, 0.08, 1.05);
-      addQuad(x - edgeDist, lSnap.height + 0.04, z, road.tangent, lSnap.normal, 0.08, 1.05);
+      addQuad(x + edgeDist, rSnap.height + 0.07, z, road.tangent, rSnap.normal, 0.08, 1.05);
+      addQuad(x - edgeDist, lSnap.height + 0.07, z, road.tangent, lSnap.normal, 0.08, 1.05);
     }
 
     if (positions.length === 0) return null;
 
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    
-    // Explicit up normal
-    const normals = new Float32Array(positions.length);
-    for (let j = 0; j < normals.length; j += 3) {
-      normals[j] = 0; normals[j + 1] = 1; normals[j + 2] = 0;
-    }
-    geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
 
     const mesh = new THREE.Mesh(geom, this.roadLineMaterial);
     mesh.receiveShadow = true;
@@ -968,6 +1269,14 @@ export class TerrainManager {
       }
     }
 
+    const preset = this.getRoutePreset(chunkCenterZ);
+    if (preset === 'coastal-road') {
+      this.addCoastalRows(props, chunkX, chunkZ, seedBase);
+    }
+    if (preset === 'mountain-pass') {
+      this.addMountainPassRows(props, chunkX, chunkZ, seedBase);
+    }
+
     if (townBoost > 0.38) {
       this.addTownRows(props, chunkX, chunkZ, seedBase, townBoost);
     }
@@ -1025,6 +1334,147 @@ export class TerrainManager {
         }
       }
     }
+  }
+
+  addCoastalRows(props, chunkX, chunkZ, seedBase) {
+    const start = Math.floor((chunkZ * this.chunkSize - this.chunkSize * 0.5) / 26) * 26;
+    const end = chunkZ * this.chunkSize + this.chunkSize * 0.5 + 26;
+    for (let roadZ = start; roadZ < end; roadZ += 26) {
+      const coast = this.getCoastalInfo(roadZ);
+      const road = this.getRoadInfo(roadZ);
+      const landSide = -coast.oceanSide;
+      const seed = seedBase * 227 + roadZ * 0.77 + landSide * 31.1;
+      if (seededRandom(seed) < 0.48) {
+        continue;
+      }
+
+      const frontageOffset = road.width + 10.5 + seededRandom(seed + 2) * 6.5;
+      const x = road.center + landSide * frontageOffset;
+      const sample = this.getSurfaceSample(x, roadZ);
+      if (sample.river.active && Math.abs(x - sample.river.center) < sample.river.width * 1.6) {
+        continue;
+      }
+      if (!sample.isOnRoad && sample.roadDistance < road.width * 1.15) {
+        continue;
+      }
+
+      const house = this.createCoastalHouseProp(seed);
+      house.position.set(x, sample.height, roadZ);
+      setUprightOrientation(
+        house,
+        (landSide < 0 ? Math.PI / 2 : -Math.PI / 2) + (seededRandom(seed + 4) - 0.5) * 0.16
+      );
+      this.applyPropShadowState(house);
+      props.push(house);
+
+      if (seededRandom(seed + 9) > 0.6) {
+        const palm = this.createTreeProp(seed + 11, 0x2f6b3d, 0x6e563c);
+        const palmX = road.center + landSide * (frontageOffset + 3.5 + seededRandom(seed + 12) * 4.2);
+        const palmSample = this.getSurfaceSample(palmX, roadZ + 6);
+        palm.position.set(palmX, palmSample.height, roadZ + 6);
+        setUprightOrientation(palm, seededRandom(seed + 13) * Math.PI * 2);
+        this.applyPropShadowState(palm);
+        props.push(palm);
+      }
+    }
+  }
+
+  addMountainPassRows(props, chunkX, chunkZ, seedBase) {
+    const start = Math.floor((chunkZ * this.chunkSize - this.chunkSize * 0.5) / 18) * 18;
+    const end = chunkZ * this.chunkSize + this.chunkSize * 0.5 + 18;
+    for (let roadZ = start; roadZ < end; roadZ += 18) {
+      const pass = this.getPassInfo(roadZ);
+      const road = this.getRoadInfo(roadZ);
+      const valleySide = -pass.mountainSide;
+      const seed = seedBase * 191 + roadZ * 0.63 + valleySide * 17.9;
+
+      if (seededRandom(seed) > 0.2) {
+        const rail = this.createGuardRailProp(seed);
+        const x = road.center + valleySide * (road.width + 2.7);
+        const sample = this.getSurfaceSample(x, roadZ);
+        rail.position.set(x, sample.height, roadZ);
+        setUprightOrientation(rail, 0);
+        this.applyPropShadowState(rail);
+        props.push(rail);
+      }
+
+      if (seededRandom(seed + 4) > 0.62) {
+        const wallX = road.center + pass.mountainSide * (road.width + 3.4 + seededRandom(seed + 5) * 2.2);
+        const wallSample = this.getSurfaceSample(wallX, roadZ + 3);
+        const rock = this.createRockProp(seed + 6, 0x676560);
+        rock.scale.multiplyScalar(1.25 + seededRandom(seed + 7) * 0.35);
+        rock.position.set(wallX, wallSample.height, roadZ + 3);
+        orientAlongNormal(rock, wallSample.normal);
+        rock.rotateY(seededRandom(seed + 8) * Math.PI * 2);
+        this.applyPropShadowState(rock);
+        props.push(rock);
+      }
+    }
+  }
+
+  createCoastalHouseProp(seed) {
+    const wallMaterial = this.getPropMaterial('coastalHouseWall', () => (
+      new THREE.MeshStandardMaterial({ color: 0xd6d1c6, roughness: 0.9 })
+    ));
+    const roofMaterial = this.getPropMaterial('coastalHouseRoof', () => (
+      new THREE.MeshStandardMaterial({ color: 0x7a5b45, roughness: 0.92 })
+    ));
+
+    const near = new THREE.Group();
+    const base = new THREE.Mesh(this.propGeo.building, wallMaterial);
+    const width = 0.55 + seededRandom(seed + 1) * 0.35;
+    const height = 0.32 + seededRandom(seed + 2) * 0.28;
+    const depth = 0.55 + seededRandom(seed + 3) * 0.35;
+    base.scale.set(width, height, depth);
+    base.position.y = height * 2.1;
+    base.castShadow = true;
+    near.add(base);
+
+    const roof = new THREE.Mesh(this.propGeo.roof, roofMaterial);
+    roof.scale.set(width * 1.06, 1, depth * 1.06);
+    roof.position.y = base.position.y + 2.15 * height;
+    roof.castShadow = true;
+    near.add(roof);
+
+    const far = new THREE.Mesh(this.propGeo.farBuilding, wallMaterial);
+    far.scale.set(width * 1.05, Math.max(0.65, height * 1.2), depth * 1.05);
+    far.position.y = 1.6 * far.scale.y;
+    far.castShadow = true;
+
+    const lod = this.createLOD(near, far);
+    lod.userData.groundOffset = 0;
+    lod.userData.keepUpright = true;
+    return lod;
+  }
+
+  createGuardRailProp(seed) {
+    const material = this.getPropMaterial('guardRail', () => (
+      new THREE.MeshStandardMaterial({ color: 0x4b4f56, roughness: 0.82, metalness: 0.25 })
+    ));
+    const near = new THREE.Group();
+    const postA = new THREE.Mesh(this.propGeo.pole, material);
+    postA.scale.set(0.75, 0.75, 0.75);
+    postA.position.set(-0.55, 1.05, 0);
+    postA.castShadow = true;
+    near.add(postA);
+    const postB = new THREE.Mesh(this.propGeo.pole, material);
+    postB.scale.set(0.75, 0.75, 0.75);
+    postB.position.set(0.55, 1.05, 0);
+    postB.castShadow = true;
+    near.add(postB);
+    const rail = new THREE.Mesh(this.propGeo.poleArm, material);
+    rail.scale.set(1.2, 2.2, 1.6);
+    rail.position.set(0, 1.55, 0);
+    rail.castShadow = true;
+    near.add(rail);
+
+    const far = new THREE.Mesh(this.propGeo.farPole, material);
+    far.position.y = 1.55;
+    far.castShadow = true;
+    const lod = this.createLOD(near, far);
+    lod.userData.groundOffset = 0;
+    lod.userData.keepUpright = true;
+    return lod;
   }
 
   createPropGeometryCache() {

@@ -97,6 +97,8 @@ const ICONS = {
   sky: '<svg viewBox="0 0 24 24"><path d="M6 16a4 4 0 1 1 1.4-7.75A5 5 0 0 1 17.8 10H18a3 3 0 1 1 0 6H6Zm6-12 1 2.2L15.2 7 13 8l-1 2.2L11 8 8.8 7 11 6.2 12 4Z"/></svg>',
   fx: '<svg viewBox="0 0 24 24"><path d="M4 6h16v2H4V6Zm2 5h12v2H6v-2Zm3 5h6v2H9v-2Z"/></svg>',
   auto: '<svg viewBox="0 0 24 24"><path d="M12 3 4 7v5c0 5 3.4 8.6 8 9 4.6-.4 8-4 8-9V7l-8-4Zm3.8 6.8-4.5 5-3.1-2.8 1.3-1.4 1.6 1.4 3.2-3.6 1.5 1.4Z"/></svg>',
+  gyro: '<svg viewBox="0 0 24 24"><path d="M11 2h2v3h-2V2Zm7.8 3.2 1.4 1.4-2.1 2.1-1.4-1.4 2.1-2.1ZM5.2 5.2 7.3 7.3 5.9 8.7 3.8 6.6l1.4-1.4ZM12 6a6 6 0 1 1 0 12 6 6 0 0 1 0-12Zm0 2a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm-9 9h3v2H3v-2Zm15 0h3v2h-3v-2Z"/></svg>',
+  fuel: '<svg viewBox="0 0 24 24"><path d="M6 3h10v8H6V3Zm2 2v4h6V5H8Zm10 2h2l2 2v9a3 3 0 0 1-3 3h-1v-2h1a1 1 0 0 0 1-1v-3h-2v-2h2V10.8L19.2 9H18V7ZM6 13h10v8H6v-8Zm2 2v4h6v-4H8Z"/></svg>',
   lamp: '<svg viewBox="0 0 24 24"><path d="M12 4c3.9 0 7 2.8 7 6.3 0 2.2-1.2 4.1-3.1 5.2V18a2 2 0 0 1-2 2h-3.8a2 2 0 0 1-2-2v-2.5C6.2 14.4 5 12.5 5 10.3 5 6.8 8.1 4 12 4Zm-1.8 16h3.6v1h-3.6v-1Z"/></svg>',
   hud: '<svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4H4V6Zm0 8h7v6H6a2 2 0 0 1-2-2v-4Zm9 0h7v4a2 2 0 0 1-2 2h-5v-6Z"/></svg>',
   road: '<svg viewBox="0 0 24 24"><path d="M10 3h4l2 18h-3l-.5-4h-1L10 21H7l3-18Zm1.3 10h1.4l-.7-6-.7 6Z"/></svg>',
@@ -113,11 +115,13 @@ export class UIManager {
     onCamera,
     onWeather,
     onQuality,
+    onGyro,
     onPause,
     onMute,
     onHeadlight,
     onAutopilot,
     onHudToggle,
+    onRefuel,
     onReturnRoad,
     onRestart,
     onMenu,
@@ -179,12 +183,20 @@ export class UIManager {
     this.rpmPill.className = 'readout-pill';
     this.boostPill = document.createElement('span');
     this.boostPill.className = 'readout-pill readout-pill-accent';
-    this.clusterReadout.append(this.rpmPill, this.boostPill);
+    this.moneyPill = document.createElement('span');
+    this.moneyPill.className = 'readout-pill readout-pill-money';
+    this.clusterReadout.append(this.rpmPill, this.boostPill, this.moneyPill);
     this.nitroMeter = document.createElement('span');
     this.nitroMeter.className = 'nitro-meter';
     this.nitroMeterBar = document.createElement('span');
     this.nitroMeter.appendChild(this.nitroMeterBar);
-    this.speed.append(this.gaugeRing, this.clusterReadout, this.nitroMeter);
+    this.fuelMeter = document.createElement('span');
+    this.fuelMeter.className = 'fuel-meter';
+    this.fuelMeterBar = document.createElement('span');
+    this.fuelMeter.appendChild(this.fuelMeterBar);
+    this.speed.append(this.gaugeRing, this.clusterReadout, this.nitroMeter, this.fuelMeter);
+    this.lastMoney = 0;
+    this.lastFuel = 1;
 
     this.status = document.createElement('div');
     this.status.className = 'status-row';
@@ -193,6 +205,8 @@ export class UIManager {
     this.cameraButton = createIconButton('Camera', 'hud-button hud-icon-button', ICONS.cam);
     this.weatherButton = createIconButton('Weather', 'hud-button hud-icon-button', ICONS.sky);
     this.qualityButton = createIconButton('Graphics Detail', 'hud-button hud-icon-button', ICONS.fx);
+    this.gyroButton = createIconButton('Gyro Steering', 'hud-button hud-icon-button hud-toggle-button', ICONS.gyro, 'Gyro');
+    this.refuelButton = createIconButton('Refuel (Spend money)', 'hud-button hud-icon-button hud-toggle-button', ICONS.fuel, 'Fuel');
     this.headlightButton = createIconButton('Headlight Auto', 'hud-button hud-icon-button', ICONS.lamp);
     this.autopilotButton = createIconButton('Autopilot', 'hud-button hud-icon-button hud-toggle-button hud-button-accent', ICONS.auto, 'Auto');
     this.hudButton = createIconButton('Toggle HUD', 'hud-button hud-icon-button', ICONS.hud);
@@ -205,6 +219,8 @@ export class UIManager {
       this.cameraButton,
       this.weatherButton,
       this.qualityButton,
+      this.gyroButton,
+      this.refuelButton,
       this.headlightButton,
       this.autopilotButton,
       this.hudButton,
@@ -218,6 +234,8 @@ export class UIManager {
     this.cameraButton.addEventListener('click', onCamera);
     this.weatherButton.addEventListener('click', onWeather);
     this.qualityButton.addEventListener('click', onQuality);
+    this.gyroButton.addEventListener('click', onGyro);
+    this.refuelButton.addEventListener('click', onRefuel);
     this.headlightButton.addEventListener('click', onHeadlight);
     this.autopilotButton.addEventListener('click', onAutopilot);
     this.hudButton.addEventListener('click', onHudToggle);
@@ -255,7 +273,8 @@ export class UIManager {
     this.returnTouchButton = createPadButton('Road', 'Reset', 'touch-button touch-button-utility');
     this.autopilotTouchButton = createPadButton('Auto', 'Pilot', 'touch-button touch-button-utility hud-button-accent');
     this.hudTouchButton = createPadButton('HUD', 'View', 'touch-button touch-button-utility');
-    this.touchDrive.append(this.brakeButton, this.accelButton, this.nitroButton, this.returnTouchButton, this.autopilotTouchButton, this.hudTouchButton);
+    this.refuelTouchButton = createPadButton('Fuel', 'Refill', 'touch-button touch-button-utility');
+    this.touchDrive.append(this.brakeButton, this.accelButton, this.nitroButton, this.returnTouchButton, this.autopilotTouchButton, this.hudTouchButton, this.refuelTouchButton);
 
     bindPress(this.leftButton, () => controls.setTouchButton('left', true), () => controls.setTouchButton('left', false));
     bindPress(this.rightButton, () => controls.setTouchButton('right', true), () => controls.setTouchButton('right', false));
@@ -265,6 +284,7 @@ export class UIManager {
     this.returnTouchButton.addEventListener('click', onReturnRoad);
     this.autopilotTouchButton.addEventListener('click', onAutopilot);
     this.hudTouchButton.addEventListener('click', onHudToggle);
+    this.refuelTouchButton.addEventListener('click', onRefuel);
 
     this.welcome = document.createElement('div');
     this.welcome.className = 'welcome-screen';
@@ -290,7 +310,9 @@ export class UIManager {
       { value: 'hill-road', label: 'Hill Road' },
       { value: 'river-run', label: 'River Run' },
       { value: 'town-run', label: 'Town Cruise' },
-      { value: 'open-highway', label: 'Open Highway' }
+      { value: 'open-highway', label: 'Open Highway' },
+      { value: 'mountain-pass', label: 'Mountain Pass' },
+      { value: 'coastal-road', label: 'Coastal Road' }
     ]);
     this.weatherSelect = createSelect([
       { value: 'auto', label: 'Auto Weather' },
@@ -306,6 +328,10 @@ export class UIManager {
     this.autopilotSelect = createSelect([
       { value: 'off', label: 'Autopilot Off' },
       { value: 'on', label: 'Autopilot On' }
+    ]);
+    this.gyroSelect = createSelect([
+      { value: 'off', label: 'Gyro Off' },
+      { value: 'on', label: 'Gyro On' }
     ]);
     this.trafficSelect = createSelect([
       { value: 'off', label: 'No Traffic' },
@@ -325,6 +351,7 @@ export class UIManager {
       createField('Weather', this.weatherSelect),
       createField('Graphics', this.qualitySelect),
       createField('Autopilot', this.autopilotSelect),
+      createField('Gyro Steering', this.gyroSelect),
       createField('Traffic', this.trafficSelect),
       createField('Game Mode', this.gameModeSelect)
     );
@@ -360,7 +387,8 @@ export class UIManager {
       quality: this.qualitySelect.value,
       trafficDensity: this.trafficSelect.value,
       gameMode: this.gameModeSelect.value,
-      autopilot: this.autopilotSelect.value === 'on'
+      autopilot: this.autopilotSelect.value === 'on',
+      gyroSteer: this.gyroSelect.value === 'on'
     };
   }
 
@@ -369,8 +397,9 @@ export class UIManager {
     this.weatherSelect.value = settings.weatherMode;
     this.qualitySelect.value = settings.quality;
     this.autopilotSelect.value = settings.autopilot ? 'on' : 'off';
+    this.gyroSelect.value = settings.gyroSteer ? 'on' : 'off';
     this.trafficSelect.value = settings.trafficDensity;
-    this.gameModeSelect.value = settings.gameMode || 'challenge';
+    this.gameModeSelect.value = settings.gameMode || 'free-run';
     this.continueButton.style.display = hasActiveRun ? 'inline-flex' : 'none';
     this.recordBox.innerHTML = `
       <div><span>Best Time</span><strong>${formatTime(records.bestTime)}</strong></div>
@@ -401,6 +430,7 @@ export class UIManager {
     rpmNormalized,
     muted,
     autopilot,
+    gyroSteer,
     gameMode,
     showHud,
     currentTime,
@@ -408,7 +438,10 @@ export class UIManager {
     bestTime,
     bestDistance,
     trafficDensity,
-    onRoadAssist
+    onRoadAssist,
+    fuel,
+    money,
+    fuelOut
   }) {
     const gaugeAngle = `${(rpmNormalized * 270).toFixed(1)}deg`;
     this.gaugeRing.style.setProperty('--gauge', gaugeAngle);
@@ -416,7 +449,28 @@ export class UIManager {
     this.speedRpm.textContent = `${Math.round(rpm)} rpm`;
     this.rpmPill.textContent = `RPM ${Math.round(rpm)}`;
     this.boostPill.textContent = `Boost ${Math.round(nitro * 100)}%`;
+    this.moneyPill.textContent = `$${Math.round(money || 0)}`;
     this.nitroMeterBar.style.width = `${Math.round(nitro * 100)}%`;
+    this.fuelMeterBar.style.width = `${Math.round((fuel ?? 1) * 100)}%`;
+    this.fuelMeter.classList.toggle('is-empty', Boolean(fuelOut));
+
+    if (gameMode === 'challenge') {
+      const nextMoney = Math.round(money || 0);
+      if (nextMoney !== this.lastMoney) {
+        this.moneyPill.classList.remove('is-pulse');
+        // restart animation
+        void this.moneyPill.offsetWidth;
+        this.moneyPill.classList.add('is-pulse');
+        this.lastMoney = nextMoney;
+      }
+      const nextFuel = fuel ?? 1;
+      if (nextFuel > this.lastFuel + 0.02) {
+        this.fuelMeter.classList.remove('is-pulse');
+        void this.fuelMeter.offsetWidth;
+        this.fuelMeter.classList.add('is-pulse');
+      }
+      this.lastFuel = nextFuel;
+    }
 
     this.rideTimeValue.textContent = formatTime(currentTime);
     this.distanceValue.textContent = `${currentDistance.toFixed(2)} km`;
@@ -431,6 +485,28 @@ export class UIManager {
     this.headlightButton.title = headlightLabel;
     this.headlightButton.dataset.tooltip = headlightLabel;
     this.headlightButton.classList.toggle('is-active', headlightMode !== 'off');
+
+    const gyroAvailable = this.compactQuery.matches && typeof window.DeviceOrientationEvent !== 'undefined';
+    this.gyroButton.style.display = gyroAvailable ? 'flex' : 'none';
+    this.gyroButton.setAttribute('aria-label', gyroSteer ? 'Gyro Steering On' : 'Gyro Steering Off');
+    this.gyroButton.title = gyroSteer ? 'Gyro Steering On' : 'Gyro Steering Off';
+    this.gyroButton.dataset.tooltip = gyroSteer ? 'Gyro Steering On' : 'Gyro Steering Off';
+    this.gyroButton.classList.toggle('is-active', gyroSteer);
+    const gyroText = this.gyroButton.querySelector('.icon-button__text');
+    if (gyroText) {
+      gyroText.textContent = gyroSteer ? 'Gyro On' : 'Gyro';
+    }
+
+    const challengeUi = gameMode === 'challenge';
+    this.moneyPill.style.display = challengeUi ? 'inline-flex' : 'none';
+    this.fuelMeter.style.display = challengeUi ? 'inline-flex' : 'none';
+    this.refuelButton.style.display = challengeUi ? 'flex' : 'none';
+    this.refuelTouchButton.style.display = challengeUi ? 'flex' : 'none';
+    const canRefuel = challengeUi && (money || 0) >= 35 && (fuel ?? 1) < 0.98;
+    this.refuelButton.classList.toggle('is-active', canRefuel);
+    this.refuelButton.setAttribute('aria-label', canRefuel ? 'Refuel (Spend $35)' : 'Refuel (Need $35)');
+    this.refuelButton.title = canRefuel ? 'Refuel (Spend $35)' : 'Refuel (Need $35)';
+    this.refuelButton.dataset.tooltip = canRefuel ? 'Refuel (Spend $35)' : 'Refuel (Need $35)';
 
     this.autopilotButton.style.display = gameMode === 'challenge' ? 'none' : 'flex';
     this.autopilotTouchButton.style.display = gameMode === 'challenge' ? 'none' : 'flex';

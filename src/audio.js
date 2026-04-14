@@ -104,4 +104,51 @@ export class AmbientAudioSystem {
     this.windGain.gain.setTargetAtTime(0.006 + speedRatio * 0.04 + rain * 0.015, this.context.currentTime, 0.16);
     this.filter.frequency.setTargetAtTime(300 + speedRatio * 1600, this.context.currentTime, 0.14);
   }
+
+  playSfx(type) {
+    if (!this.started || !this.context || !this.masterGain || this.muted) {
+      return;
+    }
+    const now = this.context.currentTime;
+    const osc = this.context.createOscillator();
+    const gain = this.context.createGain();
+    gain.gain.value = 0;
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+
+    if (type === 'coin') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(980, now);
+      osc.frequency.exponentialRampToValueAtTime(1480, now + 0.07);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.045, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+      osc.start(now);
+      osc.stop(now + 0.13);
+      return;
+    }
+
+    if (type === 'fuel') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(520, now);
+      osc.frequency.exponentialRampToValueAtTime(740, now + 0.09);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.05, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+      osc.start(now);
+      osc.stop(now + 0.15);
+      return;
+    }
+
+    if (type === 'refuel') {
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(220, now);
+      osc.frequency.exponentialRampToValueAtTime(320, now + 0.12);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.035, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+      osc.start(now);
+      osc.stop(now + 0.19);
+    }
+  }
 }
