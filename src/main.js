@@ -7,6 +7,7 @@ import { Controls } from './controls.js';
 import { UIManager } from './ui.js';
 import { TrafficSystem } from './traffic.js';
 import { AmbientAudioSystem } from './audio.js';
+import { PickupSystem } from './pickups.js';
 import {
   loadSettings,
   saveSettings,
@@ -39,17 +40,20 @@ class GameApp {
     this.bike = new BikeSystem(this.sceneManager, this.settings.cameraMode);
     this.traffic = new TrafficSystem(this.sceneManager, this.settings.trafficDensity);
     this.audio = new AmbientAudioSystem();
+    this.pickups = new PickupSystem(this.sceneManager, this.audio);
     this.ui = new UIManager({
       container: root,
       controls: this.controls,
       onCamera: () => this.toggleCamera(),
       onWeather: () => this.toggleWeather(),
       onQuality: () => this.toggleQuality(),
+      onGyro: () => this.toggleGyro(),
       onPause: () => this.togglePause(),
       onMute: () => this.toggleMute(),
       onHeadlight: () => this.toggleHeadlight(),
       onAutopilot: () => this.toggleAutopilot(),
       onHudToggle: () => this.toggleHud(),
+      onRefuel: () => this.refuel(),
       onReturnRoad: () => this.returnToRoad(),
       onRestart: () => this.startRide(this.ui.readPresetValues(), true),
       onMenu: () => this.toggleMenu(),
@@ -104,6 +108,7 @@ class GameApp {
     this.traffic.setDensity(this.settings.trafficDensity);
     this.bike.setCameraMode(this.settings.cameraMode);
     this.bike.setHeadlightMode(this.settings.headlightMode);
+    this.controls.setGyroEnabled(Boolean(this.settings.gyroSteer));
     this.audio.setMuted(Boolean(this.settings.muted));
     this.ui.setHudVisible(Boolean(this.settings.showHud));
     saveSettings(this.settings);
@@ -118,6 +123,7 @@ class GameApp {
     this.settings.headlightMode = this.bike.headlightMode;
     this.settings.gameMode = this.settings.gameMode || 'free-run';
     this.settings.autopilot = Boolean(this.settings.autopilot);
+    this.settings.gyroSteer = Boolean(this.settings.gyroSteer);
     this.settings.showHud = Boolean(this.settings.showHud);
     this.settings.paused = this.paused;
     this.settings.muted = this.audio.muted;
@@ -131,7 +137,8 @@ class GameApp {
       quality: preset.quality,
       trafficDensity: preset.trafficDensity,
       gameMode: preset.gameMode,
-      autopilot: preset.autopilot
+      autopilot: preset.autopilot,
+      gyroSteer: preset.gyroSteer
     });
 
     if (restartRun && this.hasActiveRun && (this.runStats.time > 0 || this.runStats.distance > 0)) {
@@ -145,6 +152,7 @@ class GameApp {
       this.runStats = { time: 0, distance: 0 };
       this.bike.reset(this.terrain, 0);
       this.traffic.reset();
+      this.pickups.resetForMode(this.settings.gameMode);
       this.hasActiveRun = true;
 
       // Safety: Force autopilot off for challenge mode
@@ -205,6 +213,19 @@ class GameApp {
   toggleQuality() {
     const next = this.sceneManager.quality === 'high' ? 'low' : 'high';
     this.applySettings({ quality: next });
+    this.persistSettings();
+  }
+
+  async toggleGyro() {
+    const next = !this.settings.gyroSteer;
+    if (next) {
+      const granted = await this.controls.requestGyroPermission();
+      if (!granted) {
+        return;
+      }
+    }
+    this.settings.gyroSteer = next;
+    this.controls.setGyroEnabled(next);
     this.persistSettings();
   }
 
@@ -277,10 +298,26 @@ class GameApp {
     this.checkFloatingOrigin();
 
     let weatherState = this.weather.getState();
+    this.terrain.updateTime(dt);
 
     if (!this.paused && !this.menuVisible) {
       const rawInput = this.controls.getState();
-      const input = this.settings.autopilot ? this.getAutopilotInput(rawInput) : rawInput;
+      let input = this.settings.autopilot ? this.getAutopilotInput(rawInput) : rawInput;
+
+      if (this.settings.gameMode === 'challenge') {
+        this.pickups.update(dt, this.bike, this.terrain, input);
+        if (this.pickups.fuelOut) {
+          input = {
+            ...input,
+            throttle: Math.min(input.throttle, 0.22),
+            nitro: false,
+            drift: false
+          };
+          if (this.bike.speed > 16) {
+            input.brake = Math.max(input.brake, 0.08);
+          }
+        }
+      }
       this.terrain.update(this.bike.position);
       this.weather.update(dt, this.bike.position, this.terrain);
       weatherState = this.weather.getState();
@@ -347,6 +384,7 @@ class GameApp {
       this.bike.shiftOrigin(offset);
       this.traffic.shiftOrigin(offset);
       this.terrain.shiftOrigin(offset);
+      this.pickups.shiftOrigin(offset);
 
       // Shift camera state internals
       this.sceneManager.cameraPosition.z -= offset;
@@ -379,6 +417,7 @@ class GameApp {
       rpmNormalized: this.bike.getRpmNormalized(),
       muted: this.audio.muted,
       autopilot: this.settings.autopilot,
+      gyroSteer: this.settings.gyroSteer,
       gameMode: this.settings.gameMode,
       showHud: this.settings.showHud,
       currentTime: this.runStats.time,
@@ -386,8 +425,19 @@ class GameApp {
       bestTime: this.records.bestTime,
       bestDistance: this.records.bestDistance,
       trafficDensity: this.traffic.density,
-      onRoadAssist: this.bike.onRoadAssist
+      onRoadAssist: this.bike.onRoadAssist,
+      fuel: this.pickups.fuel,
+      money: this.pickups.money,
+      fuelOut: this.pickups.fuelOut
     });
+  }
+
+  refuel() {
+    if (this.settings.gameMode !== 'challenge') {
+      return;
+    }
+    this.pickups.tryRefuelWithMoney();
+    this.persistSettings();
   }
 
   getAutopilotInput(rawInput) {
@@ -398,7 +448,7 @@ class GameApp {
       Math.sin(headingTarget - this.bike.heading),
       Math.cos(headingTarget - this.bike.heading)
     );
-    const steer = Math.max(-1, Math.min(1, -(roadError * 0.04 + headingError * 1.8)));
+    const steer = Math.max(-1, Math.min(1, roadError * 0.04 + headingError * 1.8));
 
     return {
       ...rawInput,

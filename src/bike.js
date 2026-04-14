@@ -561,9 +561,23 @@ export class BikeSystem {
       this.onRoadAssist = THREE.MathUtils.damp(this.onRoadAssist, 0, 3, dt);
     }
 
-    const finalSample = terrain.getSurfaceSample(this.position.x, this.position.z);
-    this.up.copy(finalSample.normal);
-    this.position.y = finalSample.height + 0.03;
+    // Re-sample after road-assist corrections. Using wheel-contact samples avoids clipping on steep ramps.
+    const correctedPlanarForward = this.tempPlanarForward.set(Math.sin(this.heading), 0, Math.cos(this.heading)).normalize();
+    const correctedFrontPoint = this.tempFrontPoint.copy(this.position).addScaledVector(correctedPlanarForward, wheelBase * 0.5);
+    const correctedRearPoint = this.tempRearPoint.copy(this.position).addScaledVector(correctedPlanarForward, -wheelBase * 0.5);
+    const finalCenter = terrain.getSurfaceSample(this.position.x, this.position.z);
+    const finalFront = terrain.getSurfaceSample(correctedFrontPoint.x, correctedFrontPoint.z);
+    const finalRear = terrain.getSurfaceSample(correctedRearPoint.x, correctedRearPoint.z);
+
+    const contactY = (finalFront.height + finalRear.height) * 0.5 + 0.045;
+    this.position.y = Math.max(finalCenter.height + 0.03, contactY);
+    this.up
+      .copy(finalCenter.normal)
+      .add(finalFront.normal)
+      .add(finalRear.normal)
+      .normalize();
+    this.forward.copy(correctedPlanarForward.projectOnPlane(this.up).normalize());
+    this.side.crossVectors(this.up, this.forward).normalize();
     this.root.position.copy(this.position);
     this.root.quaternion.copy(composeQuaternion(this.forward, this.up));
     this.visual.rotation.set(0, 0, this.lean, 'XYZ');

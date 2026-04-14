@@ -6,6 +6,11 @@ export class Controls {
     this.keys = {};
     this.pointerSteer = 0;
     this.pointerTarget = 0;
+    this.gyroEnabled = false;
+    this.gyroZero = 0;
+    this.gyroTarget = 0;
+    this.gyroSteer = 0;
+    this.lastGamma = 0;
     this.touchButtons = {
       accelerate: false,
       brake: false,
@@ -30,10 +35,44 @@ export class Controls {
     window.addEventListener('keydown', (event) => this.onKey(event, true));
     window.addEventListener('keyup', (event) => this.onKey(event, false));
     window.addEventListener('mousemove', (event) => this.onMouseMove(event));
+    window.addEventListener('deviceorientation', (event) => this.onDeviceOrientation(event));
     domElement.addEventListener('pointerdown', (event) => this.onPointerDown(event));
     window.addEventListener('pointermove', (event) => this.onPointerMove(event));
     window.addEventListener('pointerup', (event) => this.onPointerUp(event));
     domElement.addEventListener('touchmove', (event) => event.preventDefault(), { passive: false });
+  }
+
+  async requestGyroPermission() {
+    const DeviceOrientation = window.DeviceOrientationEvent;
+    if (!DeviceOrientation) {
+      return false;
+    }
+    if (typeof DeviceOrientation.requestPermission !== 'function') {
+      return true;
+    }
+    try {
+      const result = await DeviceOrientation.requestPermission();
+      return result === 'granted';
+    } catch (error) {
+      return false;
+    }
+  }
+
+  setGyroEnabled(enabled) {
+    this.gyroEnabled = Boolean(enabled);
+    if (this.gyroEnabled) {
+      this.gyroZero = this.lastGamma || 0;
+      this.gyroTarget = 0;
+    } else {
+      this.gyroTarget = 0;
+    }
+  }
+
+  onDeviceOrientation(event) {
+    if (typeof event.gamma !== 'number') {
+      return;
+    }
+    this.lastGamma = event.gamma;
   }
 
   onKey(event, pressed) {
@@ -98,6 +137,10 @@ export class Controls {
 
   update(dt) {
     this.pointerSteer = THREE.MathUtils.damp(this.pointerSteer, this.pointerTarget, 7, dt);
+    const maxTilt = 35;
+    const rawTilt = (this.lastGamma - this.gyroZero) / maxTilt;
+    this.gyroTarget = this.gyroEnabled ? THREE.MathUtils.clamp(rawTilt, -1, 1) : 0;
+    this.gyroSteer = THREE.MathUtils.damp(this.gyroSteer, this.gyroTarget, 6.5, dt);
   }
 
   getState() {
@@ -116,8 +159,15 @@ export class Controls {
     const nitro = Boolean(this.keys.ShiftLeft || this.keys.ShiftRight || this.touchButtons.nitro);
     const drift = Boolean(this.keys.Space);
 
+    let steer = (keySteer + touchSteer) * 0.86 - this.pointerSteer * 0.45;
+    if (this.gyroEnabled) {
+      const manualAmount = Math.min(1, Math.abs(keySteer + touchSteer) + Math.abs(this.pointerSteer));
+      const gyroWeight = THREE.MathUtils.clamp(1 - manualAmount, 0.25, 1);
+      steer = steer * (1 - 0.55 * gyroWeight) - this.gyroSteer * (0.95 * gyroWeight);
+    }
+
     return {
-      steer: THREE.MathUtils.clamp((keySteer + touchSteer) * 0.82 - this.pointerSteer * 0.35, -1, 1),
+      steer: THREE.MathUtils.clamp(steer, -1, 1),
       throttle: THREE.MathUtils.clamp(throttle, 0, 1),
       brake: THREE.MathUtils.clamp(brake, 0, 1),
       nitro,

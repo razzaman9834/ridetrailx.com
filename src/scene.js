@@ -45,7 +45,8 @@ export class SceneManager {
     this.renderer = new THREE.WebGLRenderer({
       antialias: quality === 'high',
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true
+      preserveDrawingBuffer: true,
+      logarithmicDepthBuffer: true
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
