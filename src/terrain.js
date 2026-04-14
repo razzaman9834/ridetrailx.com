@@ -336,30 +336,43 @@ export class TerrainManager {
   getBiomeWeights(x, z) {
     const preset = this.getRoutePreset(z);
     const oz = z + this.originZ;
-    const climate = this.noise.fractal2D(x * 0.0007, oz * 0.0007, 5, 0.54, 2.1);
-    const moisture = this.noise.fractal2D(x * 0.00085 + 24, oz * 0.00085 - 11, 4, 0.56, 2.2);
-    const rugged = Math.abs(this.noise.fractal2D(x * 0.0015 - 37, oz * 0.0015 + 79, 4, 0.48, 2.3));
+    // Multi-layer climate estimation
+    const climateBase = this.noise.fractal2D(x * 0.0004, oz * 0.0004, 3, 0.5, 2.0);
+    const climateDetail = this.noise.fractal2D(x * 0.0012, oz * 0.0012, 2, 0.4, 2.1);
+    const climate = climateBase * 0.8 + climateDetail * 0.2;
 
-    const grass = Math.max(0.12, 1.1 - Math.abs(climate) - Math.max(0, -moisture * 0.4));
-    const desert = Math.max(0.08, climate * 0.9 - moisture * 0.6 + 0.45);
-    const snow = Math.max(0.05, -climate * 0.85 + moisture * 0.25 + 0.4);
-    const mountains = Math.max(0.1, rugged * 1.4 + Math.max(0, -climate) * 0.18);
-    const highway = Math.max(0.05, this.noise.fractal1D(oz * 0.00042 - 12, 4, 0.58, 2.1) * 0.75 + 0.45);
+    const moistureBase = this.noise.fractal2D(x * 0.0006 + 24, oz * 0.0006 - 11, 3, 0.5, 2.0);
+    const moisture = moistureBase;
+
+    const rugged = Math.abs(this.noise.fractal2D(x * 0.001 - 37, oz * 0.001 + 79, 3, 0.45, 2.2));
+
+    // Smoothstep the noise outputs to prevent harsh lines between biomes
+    const sClimate = smoothstep(-1, 1, climate) * 2 - 1;
+    const sMoisture = smoothstep(-1, 1, moisture) * 2 - 1;
+
+    const grass = Math.max(0.05, 1.0 - Math.abs(sClimate) - Math.max(0, -sMoisture * 0.5));
+    const desert = Math.max(0.05, sClimate * 0.8 - sMoisture * 0.6 + 0.3);
+    const snow = Math.max(0.05, -sClimate * 0.8 + sMoisture * 0.3 + 0.3);
+    const mountains = Math.max(0.08, rugged * 1.5 + Math.max(0, -sClimate) * 0.2);
+    const highway = Math.max(0.05, this.noise.fractal1D(oz * 0.00042 - 12, 3, 0.5, 2.1) * 0.6 + 0.4);
 
     const biases = {
-      'hill-road': [0.8, 0.2, 0.18, 1.95, 0.35],
-      'river-run': [1.25, 0.3, 0.1, 0.95, 0.42],
-      'town-run': [0.85, 0.14, 0.08, 0.45, 1.5],
-      'open-highway': [0.75, 0.18, 0.06, 0.32, 1.8]
+      'hill-road': [0.9, 0.1, 0.1, 1.8, 0.2],
+      'river-run': [1.3, 0.2, 0.1, 0.8, 0.3],
+      'town-run': [0.9, 0.1, 0.1, 0.4, 1.6],
+      'open-highway': [0.8, 0.2, 0.05, 0.3, 1.9],
+      'mountain-pass': [0.4, 0.1, 0.5, 2.5, 0.2],
+      'coastal-road': [1.0, 0.4, 0.0, 0.5, 0.4]
     };
     const bias = biases[preset] || [1, 1, 1, 1, 1];
 
+    // Smooth out exact zero values to ensure a continuous blend
     return normalizeWeights([
-      grass * bias[0],
-      desert * bias[1],
-      snow * bias[2],
-      mountains * bias[3],
-      highway * bias[4]
+      grass * bias[0] + 0.01,
+      desert * bias[1] + 0.01,
+      snow * bias[2] + 0.01,
+      mountains * bias[3] + 0.01,
+      highway * bias[4] + 0.01
     ]);
   }
 
@@ -382,23 +395,36 @@ export class TerrainManager {
     const townFactor = this.getTownFactor(z);
     const oz = z + this.originZ;
     const roadDistance = Math.abs(x - road.center);
-    const detail = this.noise.fractal2D(x * 0.012, oz * 0.012, 3, 0.5, 2.1);
-    const gentle = this.noise.fractal2D(x * 0.0032, oz * 0.0032, 4, 0.56, 2.1);
-    const desertDunes = Math.abs(this.noise.fractal2D(x * 0.0065 + 120, oz * 0.0065 - 30, 3, 0.65, 2.15));
-    const snowRoll = this.noise.fractal2D(x * 0.0045 - 10, oz * 0.0045 + 70, 4, 0.55, 2.1);
-    const mountainRidge = Math.pow(Math.abs(this.noise.fractal2D(x * 0.008, oz * 0.008, 5, 0.5, 2.3)), 1.75);
-    const hillRise = Math.abs(this.noise.fractal1D(oz * 0.00125 + 18, 4, 0.57, 2.1)) * (
-      preset === 'mountain-pass' ? 24 :
-      preset === 'hill-road' ? 18 :
-      7
+
+    // Realistic Multi-Layer Noise
+    // Low frequency for macro elevation changes
+    const macro = this.noise.fractal2D(x * 0.001, oz * 0.001, 2, 0.5, 2.0);
+    // Mid frequency for hills
+    const gentle = this.noise.fractal2D(x * 0.0025, oz * 0.0025, 3, 0.45, 2.1);
+    // Low-amplitude details
+    const detail = this.noise.fractal2D(x * 0.008, oz * 0.008, 2, 0.4, 2.2);
+    
+    // Biome Specifics
+    const desertDunes = Math.abs(this.noise.fractal2D(x * 0.005 + 120, oz * 0.005 - 30, 2, 0.6, 2.0));
+    const snowRoll = this.noise.fractal2D(x * 0.003 - 10, oz * 0.003 + 70, 3, 0.5, 2.1);
+    
+    // Smooth erosion-like mountains
+    let rawMountain = Math.abs(this.noise.fractal2D(x * 0.004, oz * 0.004, 4, 0.45, 2.1));
+    rawMountain = 1.0 - rawMountain; // Ridged multifractal style
+    const mountainRidge = Math.pow(rawMountain, 2.2) * 2.0 - 0.5;
+
+    const hillRise = Math.abs(this.noise.fractal1D(oz * 0.0008 + 18, 3, 0.5, 2.0)) * (
+      preset === 'mountain-pass' ? 35 :
+      preset === 'hill-road' ? 22 :
+      8
     );
 
     const heights = [
-      gentle * 7 + detail * 2.5,
-      desertDunes * 8 + gentle * 1.8,
-      snowRoll * 6 + gentle * 3 + 2,
-      mountainRidge * 30 + detail * 4 + hillRise,
-      gentle * 2 + detail
+      gentle * 8 + macro * 12 + detail * 1.5, // Grasslands: rolling hills
+      desertDunes * 7 + gentle * 4 + macro * 5, // Desert: dunes, smoother
+      snowRoll * 9 + gentle * 6 + macro * 15 + 4, // Snow: elevated, thick banks
+      THREE.MathUtils.clamp(mountainRidge * 45 + macro * 25 + hillRise, -10, 85), // Mountains: clamped scale with erosion profile
+      gentle * 2.5 + detail * 0.8 // Highway: flat
     ];
 
     let baseHeight = 0;
@@ -406,69 +432,79 @@ export class TerrainManager {
       baseHeight += heights[i] * weights[i];
     }
 
+    // Mountain pass cliff processing
     if (preset === 'mountain-pass') {
       const pass = this.getPassInfo(z);
       const signed = (x - road.center) * pass.mountainSide;
-      const shoulder = road.width * 1.05;
+      const shoulder = road.width * 1.25;
       const dist = Math.max(0, Math.abs(signed) - shoulder);
-      const t = THREE.MathUtils.clamp(dist / 58, 0, 1);
-      const cliff = Math.pow(t, 1.25);
-      const wall = 78 * cliff;
-      const valley = 62 * cliff;
+      
+      // Softer cliff gradient
+      const cliff = smoothstep(0, 75, dist);
+      const wall = 60 * cliff;
+      const valley = 50 * cliff;
       baseHeight += signed > 0 ? wall : -valley;
-      baseHeight += (signed > 0 ? 1 : -1) * mountainRidge * 12;
-      baseHeight = THREE.MathUtils.lerp(
-        baseHeight,
-        pass.altitude,
-        (1 - smoothstep(shoulder * 0.9, shoulder * 2.2, roadDistance)) * 0.9
-      );
+      
+      // Clamp extreme peaks/valleys on pass
+      baseHeight = THREE.MathUtils.clamp(baseHeight, pass.altitude - 60, pass.altitude + 70);
+
+      // Smooth interpolation into pass altitude near the road
+      const roadInfluence = 1 - smoothstep(shoulder * 0.8, shoulder * 3.5, roadDistance);
+      baseHeight = THREE.MathUtils.lerp(baseHeight, pass.altitude, roadInfluence);
     }
 
     if (preset === 'coastal-road') {
       const coast = this.getCoastalInfo(z);
-      const signed = (x - road.center) * coast.oceanSide; // + towards ocean
-      const shoreStart = road.width * 1.05;
+      const signed = (x - road.center) * coast.oceanSide;
+      const shoreStart = road.width * 1.1;
       const shoreDist = Math.max(0, signed - shoreStart);
-      const oceanBlend = smoothstep(2.5, 42, shoreDist);
-      const seabed = coast.seaLevel - 1.6 - shoreDist * 0.03;
+      const oceanBlend = smoothstep(1.5, 55, shoreDist);
+      const seabed = coast.seaLevel - 1.2 - shoreDist * 0.02;
       baseHeight = THREE.MathUtils.lerp(baseHeight, seabed, oceanBlend);
 
       const landSigned = -(x - road.center) * coast.oceanSide;
       const landDist = Math.max(0, landSigned - shoreStart);
-      const landBlend = smoothstep(0, 26, landDist);
+      const landBlend = smoothstep(0, 35, landDist);
       baseHeight = THREE.MathUtils.lerp(
         baseHeight,
-        baseHeight * (1 - landBlend) + (coast.seaLevel + 2.8 + gentle * 1.2) * landBlend,
-        0.45
+        baseHeight * (1 - landBlend) + (coast.seaLevel + 3.2 + gentle * 2.5) * landBlend,
+        0.55
       );
     }
 
     if (townFactor > 0.35) {
-      const townDistance = smoothstep(road.width * 1.4, road.width * 5.8, roadDistance);
-      baseHeight = THREE.MathUtils.lerp(baseHeight, gentle * 3 + 1.2, townFactor * 0.36 * townDistance);
+      const townDistance = smoothstep(road.width * 1.2, road.width * 8.0, roadDistance);
+      baseHeight = THREE.MathUtils.lerp(baseHeight, gentle * 2 + 1.0, townFactor * 0.45 * townDistance);
     }
 
     if (river.active) {
       const riverDistance = Math.abs(x - river.center);
-      const riverInfluence = 1 - smoothstep(river.width * 0.45, river.width * 1.45, riverDistance);
-      const riverBed = river.waterLevel - 1.4 + detail * 0.35;
+      const riverInfluence = 1 - smoothstep(river.width * 0.35, river.width * 1.6, riverDistance);
+      const riverBed = river.waterLevel - 1.8 + detail * 0.2;
       baseHeight = THREE.MathUtils.lerp(baseHeight, riverBed, riverInfluence);
     }
 
+    // Road leveling
     const hillRoadElevation = preset === 'hill-road' || preset === 'mountain-pass'
-      ? this.noise.fractal1D(oz * 0.0015 + 2.2, 4, 0.58, 2.2) * 10 + (preset === 'mountain-pass' ? 20 : 6)
-      : this.noise.fractal1D(oz * 0.0034 + 2.2, 4, 0.58, 2.2) * 2.2;
+      ? this.noise.fractal1D(oz * 0.001 + 2.2, 3, 0.5, 2.0) * 12 + (preset === 'mountain-pass' ? 22 : 8)
+      : this.noise.fractal1D(oz * 0.002 + 2.2, 3, 0.5, 2.0) * 3.0;
+      
     const roadBase = hillRoadElevation;
-    const roadInfluence = 1 - smoothstep(road.width * 0.8, road.width * 2.9, roadDistance);
-    const roadCrown = THREE.MathUtils.clamp(1 - roadDistance / Math.max(road.width, 1), -1, 1) * 0.22;
-    return THREE.MathUtils.lerp(baseHeight, roadBase + roadCrown, roadInfluence * 0.92);
+    // Widened smoothing zone for roads so they don't look like they are carving harsh trenches
+    const roadInfluence = 1 - smoothstep(road.width * 0.85, road.width * 3.4, roadDistance);
+    const roadCrown = THREE.MathUtils.clamp(1 - roadDistance / Math.max(road.width, 1), -1, 1) * 0.15;
+    
+    // Critical: Apply 100% interpolation when roadInfluence is 1.0 to prevent macro terrain noise from making the road bumpy.
+    return THREE.MathUtils.lerp(baseHeight, roadBase + roadCrown, roadInfluence);
   }
 
   getSurfaceSample(x, z) {
     const height = this.getHeight(x, z);
-    const dx = this.getHeight(x + 1.2, z) - this.getHeight(x - 1.2, z);
-    const dz = this.getHeight(x, z + 1.2) - this.getHeight(x, z - 1.2);
-    const normal = new THREE.Vector3(-dx, 2.4, -dz).normalize();
+    // Increased delta step to generate smoother, less faceted normals
+    const step = 2.5; 
+    const dx = this.getHeight(x + step, z) - this.getHeight(x - step, z);
+    const dz = this.getHeight(x, z + step) - this.getHeight(x, z - step);
+    const normal = new THREE.Vector3(-dx, step * 2.0, -dz).normalize();
     const road = this.getRoadInfo(z);
     const river = this.getRiverInfo(z);
     const biome = this.getDominantBiome(x, z);
