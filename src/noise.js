@@ -5,12 +5,27 @@ function hash(seed, x, y = 0, z = 0) {
   return value - Math.floor(value);
 }
 
+// 1. IMPROVED FADE: Upgraded to Ken Perlin's "Quintic" curve for maximum smoothness.
 function fade(t) {
-  return t * t * (3 - 2 * t);
+  return t * t * t * (t * (t * 6 - 15) + 10);
 }
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
+}
+
+// Helper: Calculates random slopes (gradients) for 1D noise
+function grad1D(seed, ix, x) {
+  const h = hash(seed, ix) * 2 - 1;
+  return (x - ix) * h;
+}
+
+// Helper: Calculates random direction vectors (gradients) for 2D noise
+function grad2D(seed, ix, iy, x, y) {
+  const randomAngle = hash(seed, ix, iy) * TAU;
+  const dx = x - ix;
+  const dy = y - iy;
+  return dx * Math.cos(randomAngle) + dy * Math.sin(randomAngle);
 }
 
 export class NoiseGenerator {
@@ -18,32 +33,38 @@ export class NoiseGenerator {
     this.seed = seed;
   }
 
+  // Uses Gradient (Perlin) Noise instead of Value Noise
   value1D(x) {
     const x0 = Math.floor(x);
     const x1 = x0 + 1;
     const t = fade(x - x0);
-    const a = hash(this.seed, x0) * 2 - 1;
-    const b = hash(this.seed, x1) * 2 - 1;
-    return lerp(a, b, t);
+
+    const a = grad1D(this.seed, x0, x);
+    const b = grad1D(this.seed, x1, x);
+
+    return lerp(a, b, t) * 2; // Scaled to keep output roughly between -1 and 1
   }
 
+  // Uses Gradient (Perlin) Noise instead of Value Noise
   value2D(x, y) {
     const x0 = Math.floor(x);
     const y0 = Math.floor(y);
     const x1 = x0 + 1;
     const y1 = y0 + 1;
+
     const tx = fade(x - x0);
     const ty = fade(y - y0);
 
-    const a = hash(this.seed, x0, y0) * 2 - 1;
-    const b = hash(this.seed, x1, y0) * 2 - 1;
-    const c = hash(this.seed, x0, y1) * 2 - 1;
-    const d = hash(this.seed, x1, y1) * 2 - 1;
+    const a = grad2D(this.seed, x0, y0, x, y);
+    const b = grad2D(this.seed, x1, y0, x, y);
+    const c = grad2D(this.seed, x0, y1, x, y);
+    const d = grad2D(this.seed, x1, y1, x, y);
 
-    return lerp(lerp(a, b, tx), lerp(c, d, tx), ty);
+    return lerp(lerp(a, b, tx), lerp(c, d, tx), ty) * 1.4; // Scaled to roughly -1 to 1
   }
 
-  fractal1D(x, octaves = 4, persistence = 0.5, lacunarity = 2) {
+  // Set defaults to 1 octave for maximum smoothness (no jagged details)
+  fractal1D(x, octaves = 1, persistence = 0.01, lacunarity = 2) {
     let amplitude = 1;
     let frequency = 1;
     let total = 0;
@@ -59,7 +80,8 @@ export class NoiseGenerator {
     return total / weight;
   }
 
-  fractal2D(x, y, octaves = 4, persistence = 0.5, lacunarity = 2) {
+  // Set defaults to 1 octave for maximum smoothness
+  fractal2D(x, y, octaves = 1, persistence = 0.01, lacunarity = 2) {
     let amplitude = 1;
     let frequency = 1;
     let total = 0;
@@ -75,10 +97,13 @@ export class NoiseGenerator {
     return total / weight;
   }
 
+  // Heavily dampened output for a barely noticeable, ultra-smooth effect
   ribbon(z, scaleA, scaleB, magnitude) {
     return (
-      this.fractal1D(z * scaleA + 24.13, 4, 0.58, 2.02) * magnitude +
-      this.fractal1D(z * scaleB - 51.7, 3, 0.62, 2.33) * (magnitude * 0.45)
+      // 1. Octaves forced to 1.
+      // 2. Multipliers slashed to 0.1 (10%) and 0.05 (5%) to make it barely move.
+      this.fractal1D(z * scaleA + 24.13, 1, 0.01, 2.0) * (magnitude * 0.1) +
+      this.fractal1D(z * scaleB - 51.7, 1, 0.01, 2.0) * (magnitude * 0.05)
     );
   }
 }
